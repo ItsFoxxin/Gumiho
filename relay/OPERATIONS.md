@@ -48,16 +48,19 @@ do not place them in a normal shared Proxmox backup store without access control
 
 ## Restore
 
-1. Verify the selected backup.
-2. Stop the service: `systemctl stop gumiho-link`.
-3. Create a fresh backup of the current `/var/lib/gumiho-link` directory before replacing anything.
-4. Copy the verified `private-bootstrap.json` and optional `private-membership.json` into
-   `/var/lib/gumiho-link`, owned by `gumiho-link:gumiho-link` with mode 0600. Remove any leftover
-   `.gumiho-membership.intent.json` / `.staged` files only after keeping a copy (see *Storage authority*).
-5. Start the service and run both health checks.
+There is no restore command, and restoring historical membership is **not** a routine operation: it reactivates credentials revoked
+after the backup and resurrects removed members. See *One-way migration boundary and rollback* under *Storage authority*.
 
-Restoring rolls membership back to that snapshot. All clients refresh because every relay
-restart creates a new protocol epoch. Live tactical data is never restored.
+1. Verify the selected backup with `backup.mjs verify`.
+2. Stop the service: `systemctl stop gumiho-link`.
+3. Run `backup.mjs check-restore /etc/gumiho-link/relay.json <backup-dir>`. Proceed only on `RESTORABLE` (a schema v2 backup of this
+   store that is not older than the committed state). On `REFUSED`, stop: historical reinstatement is controlled authority
+   reconstruction (owner decision, RH-06) and requires reissuing every member credential.
+4. Keep a copy of the current `/var/lib/gumiho-link` directory (including dot files) before replacing anything.
+5. Copy the verified files into `/var/lib/gumiho-link` owned by `gumiho-link:gumiho-link` mode 0600, never leaving a stale
+   `.gumiho-membership.intent.json` / `.staged` / `.previous` mix behind, then start the service and run both health checks.
+
+Live tactical data is never restored; every restart creates a new protocol epoch and clients refresh.
 
 ## Lost member or Founder key
 
@@ -82,7 +85,8 @@ Before an update, create and verify a membership backup. The installer preserves
 existing config and bootstrap credential, saves an application/config tarball, and keeps
 one adjacent `.codex-original` copy of an existing systemd unit. After updating, run the
 automated tests, restart the service and verify local/public health. Roll back application
-files without rolling back membership unless state recovery is specifically required.
+files without rolling back membership. A relay build from before schema v2 cannot read a migrated store, so application rollback past
+the migration is not supported (see *Storage authority*).
 
 Never expose port 8791, run Node as root, log bearer headers, or put private JSON files in
 a modpack/source archive. Caddy and Proxmox firewall logs should not record request bodies
@@ -116,30 +120,64 @@ remains only as a secondary diagnostic). Consequences:
 
 ### Files in the membership directory
 `private-membership.json` (schema v2, authoritative), `.gumiho-membership.identity.json` (store-identity marker,
-distinguishes first start from data loss), `.gumiho-membership.intent.json` and `.gumiho-membership.<uuid>.staged`
-(only while a transaction is in flight or interrupted), `.gumiho-membership.pre-v2.<digest>.bak` (copy of the schema v1
-file taken before migration). None of these contain plaintext credentials; intents hold identifiers and SHA-256 digests.
+distinguishes first start from data loss), `.gumiho-membership.intent.json`, `.gumiho-membership.<uuid>.staged` and `.gumiho-membership.<uuid>.previous`
+(only while a transaction is in flight or interrupted; `.previous` is a hard link to the pre-transaction state so recovery can validate the
+whole transition), `.gumiho-membership.pre-v2.<digest>.bak` while a schema v1 migration is unfinished, which becomes
+`.gumiho-membership.pre-v2.<digest>.committed` once schema v2 is committed. The `.committed` file is forensic evidence of the
+one-way migration boundary and **must never be restored**: it holds credential hashes that may since have been revoked.
+None of these contain plaintext credentials; intents hold identifiers and SHA-256 digests.
+
+### Initialization
+A production start (`main.mjs --config`) never creates a membership store. A brand-new store is created only by the explicit
+`node src/main.mjs --init-membership <bootstrap-file> <membership-file>` (the installer runs it for a fresh install) and only in a
+directory that holds no authority evidence at all: no membership file, identity marker, intent, staged/previous file or
+pre-v2 copy. Development mode (`main.mjs <bootstrap> <membership> [port]`) initializes implicitly. If any evidence remains while the
+membership file is missing the relay refuses to start (`membership_missing`); a v2 file without its identity marker
+(`identity_marker_missing`) or with a foreign one (`store_identity_mismatch`) is never adopted. Removing the whole directory
+contents, including the marker, is indistinguishable from a fresh install and is an operator-level risk this code cannot detect.
 
 ### Startup recovery
-Under ownership and before any listener opens the relay: (1) completes an interrupted transaction (current file equals
-the intent's next digest, or equals the previous digest with a valid staged next state), (2) removes stray staged files
-that never had an intent, (3) validates the store, (4) migrates schema v1 or initializes a brand-new store.
-It refuses to start (exit 1, code printed) on corrupt or contradictory intents, a missing staged file, an unexpectedly
-missing membership file in an already-initialized store (`membership_missing`), an unsupported schema, a bootstrap
-file that does not match the store, a store identity mismatch, or a v1 file in an already-migrated store. Never
-"fix" these by deleting the intent or marker without first keeping a copy and confirming which state is correct.
+Under ownership and before any listener opens the relay: (1) validates and completes an interrupted transaction, (2) removes stray staged
+files that never had an intent, (3) validates the store, (4) migrates schema v1. Completing a transaction (installed or staged) first
+requires: intent well-formed; previous-state evidence present and matching its digest; next state matching the intent digest, store
+identity and revision; schema, bootstrap binding and membership invariants valid; and the full transition rules from the previous state
+(revision +1, same store, no provisioning record dropped inside a generation, generation unchanged or +1; v1 migrations must be exactly
+equivalent). A matching digest alone never suffices. It refuses to start (exit 1, code printed) on corrupt or contradictory evidence, a
+missing staged or previous file, a missing membership file in an initialized store, an unsupported schema, a bootstrap file that does not
+match the store, or a v1 file where a v2 authority existed. Never "fix" these by deleting the intent or marker without first keeping a
+copy and confirming which state is correct; authenticated service stays unavailable until resolved.
 
-### Schema v1 -> v2 migration and rollback limits
-Migration happens automatically on first start with this build, through the same durable transaction. It keeps team
-and member identifiers, roles and credential hashes, creates the store identity, generation 1, revision 1 and the
-bootstrap fingerprint, and **invalidates all outstanding invitations**. Before migrating it saves the v1 file as
-`.gumiho-membership.pre-v2.<digest>.bak`. A relay from before this change rejects a v2 file (fail closed), so rolling the
-application back requires: stop the service, restore the saved v1 file (and remove the marker, intent and staged files
-only as part of that deliberate rollback), then start the old build. Credential replacements and other changes made
-after migration are lost by such a rollback. Restoring an older v1 backup over a migrated store with this build is
-refused (`unsafe_downgrade`). There is no supported restore command yet and exact-current backup freshness evidence
-belongs to RH-06: restore remains the manual procedure above, with the service stopped.
+### Persistence outcomes
+Anything that fails before the intent is installed is NOT_COMMITTED and leaves no residue. Once the intent rename has been attempted
+and its absence cannot be proven, or any later step fails (intent directory sync, ownership re-check, replacement, directory sync,
+finalization, cleanup), the outcome is COMMIT_UNCERTAIN: the relay becomes unhealthy and restart recovery decides. An out-of-band change
+to the membership file is also COMMIT_UNCERTAIN. Ownership is re-verified before staging, before the replacement and before finalization.
+
+### One-way migration boundary and rollback
+Schema v1 -> v2 is **one-way**. Migration happens automatically on first start with this build through the same durable transaction,
+keeps team and member identifiers, roles and credential hashes, creates the store identity, generation 1, revision 1 and the bootstrap
+fingerprint, and **invalidates all outstanding invitations**. Afterwards:
+- A schema v1 file found where the identity marker or a `.committed` migration record exists is refused (`unsafe_downgrade`): restoring
+  the pre-migration file, or any historical v1 backup, would reactivate credentials revoked since and resurrect removed members.
+  Retrying an *unfinished* migration (no marker, no sealed record) is the only supported v1 handling.
+- A previous relay build cannot read a v2 file (it fails closed), so rolling the application back is **not supported** and there is no
+  rollback procedure that preserves authority. Fix forward.
+- `backup.mjs check-restore <relay-config> <backup-dir>` is the restore gate. It requires exclusive ownership and recovered current
+  authority and prints RESTORABLE only for a schema v2 backup of the same store and generation whose revision is not older than the
+  committed authority; every historical backup is REFUSED. There is no restore command, and restoring by hand over a store that
+  fails the gate is unsupported.
+- If a historical state genuinely has to be reinstated (for example the current store is destroyed), that is controlled authority
+  reconstruction, not a restore: it needs an explicit owner decision and the RH-06 recovery procedure, and **every member credential must
+  be treated as compromised and reissued** before the relay is opened, because credentials replaced or revoked after the backup become
+  valid again. Loss of later changes is never acceptable credential-revocation behavior.
 No production migration has been performed or authorized.
+
+### Offline credential replacement (`operator.mjs rotate-member`)
+Bounded handoff only; the complete recoverable procedure is RH-06. The relay must be stopped. Order: the replacement is written to
+`<output>.pending` and fsynced (with its directory) first, then membership commits, then the file is renamed to the output. The pending
+file is deleted only when the outcome is provably NOT_COMMITTED. After a crash, an uncertain outcome or a lost response the pending file
+remains; start the relay once (or just re-run the same command, which recovers first) and re-run the same `rotate-member` command: if the
+pending credential matches committed authority the handoff is completed, otherwise the command refuses and keeps the file as evidence.
 
 ### Staged availability warning
 This build disables legacy invitation, founder and credential-rotation mutations (see `docs/LINK-PROTOCOL.md`)
@@ -163,17 +201,20 @@ unique ids, at most 2048; RH-07 owns the semantics), `serializeMembership(state)
 **`storage-lock.mjs`**. `acquireOwnership(membershipFile, {purpose, timeoutMs}) -> Promise<Ownership>`; rejects with
 `OwnershipError.code` in `ownership_conflict | flock_missing | lock_file_unusable | unsupported_platform | acquire_timeout | flock_failed`.
 `Ownership`: `directory` (canonical), `membershipFile`, `lockFile`, `held`, `assertHeld()` (throws `ownership_lost`), `onLost(cb)`,
-`release()`. `isOwnership(x)` is the only way storage APIs accept ownership. Mechanism: a helper process holds the
-`flock` and exits when the owner's pipe closes (graceful release, crash or SIGKILL).
+`release()`. `isOwnership(x)` is the only way storage APIs accept ownership. Mechanism: the owner opens and validates the exact lock file (regular, private, single link, path
+identity) and the storage directory, then hands both descriptors to a helper (`sh` + `flock <fd>`) and closes its own copies; the
+helper is the only holder and exits when the owner's pipe closes (graceful release, crash or SIGKILL). Because the directory is
+locked as well, replacing the lock file cannot create a second independent owner; `assertHeld()` also checks the helper is running
+(/proc state), the lock-file inode and the directory identity. Descendants of the owner never inherit the lock.
 
-**`storage.mjs`**. `openMembershipAuthority({ownership, bootstrapToken, clock?, hooks?}) -> authority` (synchronous; runs recovery,
-initialization or migration; throws `AuthorityError.code` as listed above). `authority.state()` (deep copy of the committed envelope),
+**`storage.mjs`**. `openMembershipAuthority({ownership, bootstrapToken, initialize?, clock?, hooks?}) -> authority` (synchronous; runs recovery,
+explicit initialization (`initialize: true`) or migration; throws `AuthorityError.code` as listed above). `authority.state()` (deep copy of the committed envelope),
 `identity()` `{storeId, generation, revision}`, `digest()`, `health()` `{state, reason}`, and
 `commit(nextEnvelope) -> 'COMMITTED' | 'NOT_COMMITTED' | 'COMMIT_UNCERTAIN'` (never throws). Validation or any failure before
 the intent is durable gives NOT_COMMITTED (staged residue removed); any failure after it gives COMMIT_UNCERTAIN and the authority
 refuses further commits until restart recovery. `parseMembershipBytes`, `readMembershipFile(file, {bootstrapToken})` (read-only
-validation of a non-authoritative copy), `migrateV1ToV2` and `OUTCOME` are also exported. `hooks(point)` is test-only fault
-injection (`before-stage-sync, before-intent, after-intent, before-replace, after-replace, before-finalize`) and is never wired to configuration.
+validation of a non-authoritative copy), `migrateV1ToV2` and `OUTCOME` are also exported. `assessRestore(current, backup)` is the restore gate. `hooks(point)` is test-only fault
+injection (`before-stage-sync, before-intent, before-intent-sync, after-intent, before-replace, after-replace, before-finalize, after-intent-unlink`) and is never wired to configuration.
 
 **`core.mjs`**. `new RelayCore({bootstrapToken, state?, persist?, clock?})` takes a v2 envelope; `persist(nextEnvelope)` returns
 `undefined | outcome | {outcome}` (a throw means NOT_COMMITTED); durable relays pass `authority.commit`. `core.authority`
@@ -185,8 +226,8 @@ sessions, publications and pings; every authenticated call then throws `RelayErr
 
 **Offline recovery integration (RH-06).** An offline operation must `acquireOwnership`, `openMembershipAuthority`, build a
 `RelayCore` with `persist: authority.commit`, mutate only through core transactions, and `release()`. `operator.mjs`
-`rotateMemberOffline` is the reference; it keeps its `.pending` handoff file when the outcome is COMMIT_UNCERTAIN because
-restart recovery may have committed the credential it contains. Complete pending-output recovery is RH-06 scope.
+`rotateMemberOffline` is the reference; it writes the pending handoff durably before committing, keeps it after any outcome other than provable NOT_COMMITTED and reconciles it on
+re-run (test-only options `hooks`, `beforeHandoff`). Complete pending-output recovery is RH-06 scope.
 
 **Entrypoint enforcement.** Authority files can only be read or written through `openMembershipAuthority`, which accepts
 only a live ownership object, so `main.mjs`, `operator.mjs` and `backup.mjs` cannot bypass the lock. Hand edits and ad-hoc scripts

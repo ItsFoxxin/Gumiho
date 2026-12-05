@@ -16,7 +16,9 @@ import { isOwnership } from './storage-lock.mjs';
 export const OUTCOME = PERSIST_OUTCOMES;
 export const INTENT_FILENAME = '.gumiho-membership.intent.json';
 export const IDENTITY_FILENAME = '.gumiho-membership.identity.json';
-const STRAY = /^\.gumiho-membership\.[a-f0-9-]{36}\.(?:staged|intent-tmp)$/;
+const STRAY = /^\.gumiho-membership\.[a-f0-9-]{36}\.(?:staged|intent-tmp|previous)$/;
+const MIGRATION_PENDING = /^\.gumiho-membership\.pre-v2\.[a-f0-9]{16}\.bak$/;
+const MIGRATION_SEALED = /^\.gumiho-membership\.pre-v2\.[a-f0-9]{16}\.committed$/;
 const intentPattern = /^\.gumiho-membership\.[a-f0-9-]{36}\.staged$/;
 
 export class AuthorityError extends Error {
@@ -136,107 +138,185 @@ function ensureIdentityMarker(directory, storeId) {
 }
 
 // ---------------------------------------------------------------- authority
+const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /**
  * @param {object} options
  * @param ownership managed exclusive ownership (storage-lock.acquireOwnership)
  * @param bootstrapToken configured bootstrap credential (bound to the store by fingerprint)
+ * @param initialize true only for explicit initialization (`main.mjs --init-membership`, development mode, tests):
+ *   a brand-new store is created only in a directory that holds no authority evidence at all.
  * @param hooks optional fault-injection callback invoked with a point name; may throw or kill the process
- *   (points: before-stage-sync, before-intent, after-intent, before-replace, after-replace, before-finalize).
- *   Never wired to configuration; for tests only.
+ *   (points: before-stage-sync, before-intent, before-intent-sync, after-intent, before-replace, after-replace,
+ *   before-finalize, after-intent-unlink). Never wired to configuration; for tests only.
  */
-export function openMembershipAuthority({ ownership, bootstrapToken, clock = Date.now, hooks = () => {} }) {
+export function openMembershipAuthority({ ownership, bootstrapToken, clock = Date.now, hooks = () => {}, initialize = false }) {
   if (!isOwnership(ownership)) throw new AuthorityError('ownership_required', 'Managed exclusive storage ownership is required');
   ownership.assertHeld();
   const directory = ownership.directory, target = ownership.membershipFile;
   const intentFile = path.join(directory, INTENT_FILENAME);
   let current = null, currentDigest = null, unhealthy = null;
+  const sync = () => syncDirectory(directory);
 
   const transact = (next, previous) => {
     const transactionId = randomUUID();
     const stagedName = `.gumiho-membership.${transactionId}.staged`, staged = path.join(directory, stagedName);
+    const previousFile = path.join(directory, `.gumiho-membership.${transactionId}.previous`);
     const tempIntent = path.join(directory, `.gumiho-membership.${transactionId}.intent-tmp`);
-    let bytes, intentRenamed = false;
+    let bytes, intentMayExist = false;
+    const cleanup = () => { unlinkQuiet(tempIntent); unlinkQuiet(staged); unlinkQuiet(previousFile); };
     try {
       ownership.assertHeld();
+      if (fs.existsSync(intentFile)) throw Object.assign(new Error('Unexpected transaction intent'), { uncertain: true });
       validateTransition(previous?.envelope ?? null, next);
       restoreTeams(next.teams, clock);
       bytes = serializeMembership(next);
+      if (previous) {
+        const onDisk = readRegular(target);
+        if (onDisk === null || digestBytes(onDisk) !== previous.digest)
+          throw Object.assign(new Error('Membership authority changed outside the transaction'), { uncertain: true });
+      }
       createPrivateFile(staged, bytes, () => hooks('before-stage-sync'));
+      // Keep the previous state (hard link) so recovery can validate the full transition after replacement.
+      if (previous) fs.linkSync(target, previousFile);
       hooks('before-intent');
       const intent = Buffer.from(JSON.stringify({ version: 1, transactionId, storeId: next.storeId,
         previous: previous ? { revision: previous.revision, digest: previous.digest } : null,
         next: { revision: next.revision, digest: digestBytes(bytes) }, stagedFile: stagedName }));
       createPrivateFile(tempIntent, intent);
-      fs.renameSync(tempIntent, intentFile); intentRenamed = true;
-      syncDirectory(directory);
-    } catch (failure) {
-      if (!intentRenamed) {
-        unlinkQuiet(tempIntent); unlinkQuiet(staged);
-        return { outcome: OUTCOME.NOT_COMMITTED, error: failure };
+      intentMayExist = true;               // from here the durable evidence may have changed
+      try { fs.renameSync(tempIntent, intentFile); }
+      catch (failure) {
+        let present = null;
+        try { fs.lstatSync(intentFile); present = true; } catch (inspect) { if (inspect.code === 'ENOENT') present = false; }
+        if (present !== false) throw failure;       // cannot prove the intent was not installed
+        intentMayExist = false; throw failure;      // provably not installed: safe to roll back
       }
+      hooks('before-intent-sync');
+      sync();
+    } catch (failure) {
+      if (!intentMayExist && !failure?.uncertain) { cleanup(); return { outcome: OUTCOME.NOT_COMMITTED, error: failure }; }
+      if (!intentMayExist) cleanup();              // uncertain by authority tampering, but nothing of ours is durable
       unhealthy = failure; return { outcome: OUTCOME.COMMIT_UNCERTAIN, error: failure };
     }
     try {
       hooks('after-intent');
+      ownership.assertHeld();
       ensureIdentityMarker(directory, next.storeId);
       hooks('before-replace');
+      ownership.assertHeld();
       fs.renameSync(staged, target);
       hooks('after-replace');
-      syncDirectory(directory);
+      sync();
       hooks('before-finalize');
+      ownership.assertHeld();
       fs.unlinkSync(intentFile);
-      syncDirectory(directory);
+      hooks('after-intent-unlink');
+      sync();
     } catch (failure) {
       unhealthy = failure; return { outcome: OUTCOME.COMMIT_UNCERTAIN, error: failure };
     }
+    unlinkQuiet(previousFile);
     current = structuredClone(next); currentDigest = digestBytes(bytes);
     return { outcome: OUTCOME.COMMITTED };
   };
 
+  /** Validates an interrupted transaction completely before it is installed, finalized or its evidence deleted. */
   const recoverIntent = () => {
     const intentBytes = readRegular(intentFile, 4096);
     if (intentBytes === null) return;
     const intent = parseIntent(intentBytes);
+    const stagedFile = path.join(directory, intent.stagedFile);
+    const previousFile = path.join(directory, `.gumiho-membership.${intent.transactionId}.previous`);
     const currentBytes = readRegular(target), digest = currentBytes === null ? null : digestBytes(currentBytes);
-    if (digest !== intent.next.digest) {
-      const matchesPrevious = intent.previous === null ? digest === null : digest === intent.previous.digest;
-      if (!matchesPrevious) refuse('contradictory_evidence', 'Membership state matches neither side of the interrupted transaction');
-      const staged = readRegular(path.join(directory, intent.stagedFile));
-      if (staged === null) refuse('missing_staged', 'Interrupted transaction has no staged state');
-      if (digestBytes(staged) !== intent.next.digest) refuse('contradictory_evidence', 'Staged state does not match the intent digest');
-      const parsed = parseMembershipBytes(staged, { bootstrapToken, clock });
+    const contradiction = message => refuse('contradictory_evidence', message);
+    const nextOf = bytes => {
+      const parsed = parseMembershipBytes(bytes, { bootstrapToken, clock });
       if (parsed.schema !== 2 || parsed.envelope.storeId !== intent.storeId || parsed.envelope.revision !== intent.next.revision)
-        refuse('contradictory_evidence', 'Staged state does not match the intent identity');
-      fs.renameSync(path.join(directory, intent.stagedFile), target);
-      syncDirectory(directory);
+        contradiction('Next state does not match the transaction intent');
+      return parsed.envelope;
+    };
+    let previousParsed = null;
+    if (intent.previous === null) {
+      if (fs.existsSync(previousFile)) contradiction('Unexpected previous-state evidence');
+    } else {
+      const previousBytes = readRegular(previousFile);
+      if (previousBytes === null) refuse('missing_previous', 'Interrupted transaction has no previous-state evidence');
+      if (digestBytes(previousBytes) !== intent.previous.digest) contradiction('Previous-state evidence does not match the intent digest');
+      previousParsed = parseMembershipBytes(previousBytes, { bootstrapToken, clock });
     }
+    const installed = digest === intent.next.digest;
+    let nextEnvelope, stagedBytes = null;
+    if (installed) nextEnvelope = nextOf(currentBytes);
+    else {
+      const matchesPrevious = intent.previous === null ? digest === null : digest === intent.previous.digest;
+      if (!matchesPrevious) contradiction('Membership state matches neither side of the interrupted transaction');
+      stagedBytes = readRegular(stagedFile);
+      if (stagedBytes === null) refuse('missing_staged', 'Interrupted transaction has no staged state');
+      if (digestBytes(stagedBytes) !== intent.next.digest) contradiction('Staged state does not match the intent digest');
+      nextEnvelope = nextOf(stagedBytes);
+    }
+    // A matching digest is not enough: the accepted authority transition rules must hold.
+    try {
+      if (previousParsed === null) { if (nextEnvelope.revision !== '1') contradiction('Initial state must have revision 1'); }
+      else if (previousParsed.schema === 2) {
+        if (previousParsed.envelope.revision !== intent.previous.revision) contradiction('Previous revision does not match the intent');
+        validateTransition(previousParsed.envelope, nextEnvelope);
+      } else {
+        const expected = migrateV1ToV2(previousParsed.legacy, { bootstrapToken, storeId: nextEnvelope.storeId, generation: nextEnvelope.generation });
+        if (intent.previous.revision !== '0' || nextEnvelope.generation !== 1 || !deepEqual(expected.teams, nextEnvelope.teams) ||
+            !deepEqual(expected.provisioning, nextEnvelope.provisioning) || expected.bootstrapFingerprint !== nextEnvelope.bootstrapFingerprint)
+          contradiction('Migrated state is not equivalent to the previous schema v1 state');
+      }
+    } catch (failure) { if (failure instanceof SchemaError) contradiction(failure.message); throw failure; }
+    if (!installed) { fs.renameSync(stagedFile, target); sync(); }
     ensureIdentityMarker(directory, intent.storeId);
     fs.unlinkSync(intentFile);
-    unlinkQuiet(path.join(directory, intent.stagedFile));
-    syncDirectory(directory);
+    unlinkQuiet(stagedFile); unlinkQuiet(previousFile);
+    sync();
+  };
+
+  const names = () => fs.readdirSync(directory);
+  /** After a committed v2 state exists, the pre-migration copy is sealed as historical (never restorable evidence). */
+  const sealMigrationEvidence = () => {
+    let changed = false;
+    for (const name of names()) if (MIGRATION_PENDING.test(name)) {
+      fs.renameSync(path.join(directory, name), path.join(directory, name.replace(/\.bak$/, '.committed'))); changed = true;
+    }
+    if (changed) sync();
   };
 
   // ---- startup recovery (exclusive ownership held, before any authenticated service)
   recoverIntent();
-  for (const name of fs.readdirSync(directory)) if (STRAY.test(name)) unlinkQuiet(path.join(directory, name));
+  for (const name of names()) if (STRAY.test(name)) unlinkQuiet(path.join(directory, name));
   const bytes = readRegular(target), marker = readIdentityMarker(directory);
+  const pendingBackups = names().filter(name => MIGRATION_PENDING.test(name));
+  const sealedBackups = names().filter(name => MIGRATION_SEALED.test(name));
   if (bytes === null) {
-    if (marker !== null) refuse('membership_missing', 'Membership state is missing but this store was initialized; refusing to start empty');
-    const initial = newEnvelope({ bootstrapToken, storeId: randomUUID() });
-    const result = transact(initial, null);
+    if (marker !== null || pendingBackups.length || sealedBackups.length)
+      refuse('membership_missing', 'Membership state is missing but this store has prior authority evidence; refusing to start empty');
+    if (!initialize)
+      refuse('not_initialized', 'No membership store exists; initialize it explicitly (main.mjs --init-membership) before starting');
+    const result = transact(newEnvelope({ bootstrapToken, storeId: randomUUID() }), null);
     if (result.outcome !== OUTCOME.COMMITTED) refuse('initialization_failed', 'Could not initialize membership state: ' + result.outcome);
   } else {
     const parsed = parseMembershipBytes(bytes, { bootstrapToken, clock }), digest = digestBytes(bytes);
     if (parsed.schema === 2) {
-      ensureIdentityMarker(directory, parsed.envelope.storeId);
+      if (marker === null) refuse('identity_marker_missing', 'Membership state exists without its store identity marker; refusing to adopt it');
+      if (marker.storeId !== parsed.envelope.storeId) refuse('store_identity_mismatch', 'Membership store identity does not match the identity marker');
       current = structuredClone(parsed.envelope); currentDigest = digest;
+      sealMigrationEvidence();
     } else {
-      if (marker !== null) refuse('unsafe_downgrade', 'Schema v1 membership found in a store already migrated to v2; refusing to migrate');
-      const backup = path.join(directory, `.gumiho-membership.pre-v2.${digest.slice(0, 16)}.bak`);
-      if (!fs.existsSync(backup)) { createPrivateFile(backup, bytes); syncDirectory(directory); }
+      // One-way boundary: a schema v1 file is only ever migrated when nothing proves a v2 authority existed here.
+      if (marker !== null || sealedBackups.length)
+        refuse('unsafe_downgrade', 'Schema v1 membership found where a v2 authority already existed; historical restore is not supported');
+      const backupName = `.gumiho-membership.pre-v2.${digest.slice(0, 16)}.bak`;
+      if (pendingBackups.some(name => name !== backupName))
+        refuse('migration_evidence_conflict', 'A different schema v1 file was already staged for migration; manual review required');
+      if (!pendingBackups.length) { createPrivateFile(path.join(directory, backupName), bytes); sync(); }
       const migrated = migrateV1ToV2(parsed.legacy, { bootstrapToken, storeId: randomUUID() });
       const result = transact(migrated, { revision: '0', digest, envelope: null });
       if (result.outcome !== OUTCOME.COMMITTED) refuse('migration_failed', 'Schema migration did not commit: ' + result.outcome);
+      sealMigrationEvidence();
     }
   }
 
@@ -254,4 +334,21 @@ export function openMembershipAuthority({ ownership, bootstrapToken, clock = Dat
       return result.outcome;
     }
   });
+}
+
+/**
+ * Restore gate for the manual restoration procedure. A backup may only be reinstated when it is a schema v2 copy
+ * of this very store at this generation whose revision is not older than the committed authority; anything
+ * older would reactivate revoked credentials or removed members and is refused.
+ */
+export function assessRestore(current, backup) {
+  const reasons = [];
+  if (backup.schema !== 2) reasons.push('schema v1 backup: historical authority cannot be restored over a hardened store');
+  else {
+    if (backup.envelope.storeId !== current.storeId) reasons.push('backup belongs to a different store identity');
+    if (backup.envelope.generation !== current.generation) reasons.push('backup is from a different authority generation');
+    if (parseRevision(backup.envelope.revision) < parseRevision(current.revision))
+      reasons.push('backup revision is older than committed authority (would reactivate revoked credentials or removed members)');
+  }
+  return { restorable: reasons.length === 0, reasons };
 }

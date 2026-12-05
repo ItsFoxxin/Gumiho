@@ -160,7 +160,7 @@ test('invalid schema v1 content aborts migration without touching the file', asy
 
 // ------------------------------------------------------------------ persistence outcomes and fault injection
 const PRE_INTENT = ['before-stage-sync', 'before-intent'];
-const POST_INTENT = ['after-intent', 'before-replace', 'after-replace', 'before-finalize'];
+const POST_INTENT = ['before-intent-sync', 'after-intent', 'before-replace', 'after-replace', 'before-finalize', 'after-intent-unlink'];
 const failingAt = point => name => { if (name === point) throw new Error('injected ' + point); };
 async function armed(t, f) {
   let point = null;
@@ -265,7 +265,7 @@ test('restart with corrupt, contradictory or incomplete transaction evidence fai
     ['contradictory_evidence', (f, i) => fs.appendFileSync(f.file, ' ')],
     ['missing_staged', (f, i, s) => fs.unlinkSync(s)],
     ['invalid_file', (f, i, s) => fs.chmodSync(s, 0o644)],
-    ['missing_staged', (f, i, s) => { fs.unlinkSync(f.file); fs.unlinkSync(s); fs.writeFileSync(f.intentFile, JSON.stringify({ ...i, previous: null, next: { ...i.next, revision: '1' } }), { mode: 0o600 }); }]
+    ['contradictory_evidence', (f, i, s) => { fs.unlinkSync(f.file); fs.unlinkSync(s); fs.writeFileSync(f.intentFile, JSON.stringify({ ...i, previous: null, next: { ...i.next, revision: '1' } }), { mode: 0o600 }); }]
   ];
   for (const [code, tamper] of cases) {
     const f = setup(t), { intent, staged } = await interruptedTransaction(t, f);

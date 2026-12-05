@@ -13,13 +13,13 @@ export function tempDir(t, prefix = 'gumiho-link-test-') {
 }
 
 /** Acquire ownership, recover/open authority and build a RelayCore wired to it. */
-export async function openAuthority(t, { file, bootstrapToken, hooks, clock } = {}) {
+export async function openAuthority(t, { file, bootstrapToken, hooks, clock, initialize = true } = {}) {
   const ownership = await acquireOwnership(file, { purpose: 'test' });
   let released = false;
   const release = async () => { if (!released) { released = true; await ownership.release(); } };
   t.after(release);
   let authority;
-  try { authority = openMembershipAuthority({ ownership, bootstrapToken, hooks, clock }); }
+  try { authority = openMembershipAuthority({ ownership, bootstrapToken, hooks, clock, initialize }); }
   catch (failure) { await release(); throw failure; }
   const core = new RelayCore({ bootstrapToken, clock, state: authority.state(),
     persist: envelope => authority.commit(envelope) });
@@ -75,4 +75,17 @@ export async function eventually(check, { timeoutMs = 4000, intervalMs = 25 } = 
       await new Promise(resolve => setTimeout(resolve, intervalMs));
     }
   }
+}
+
+/** Direct children of a process (Linux /proc scan). */
+export function childrenOf(pid) {
+  const found = [];
+  for (const name of fs.readdirSync('/proc')) {
+    if (!/^[0-9]+$/.test(name)) continue;
+    try {
+      const text = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
+      if (Number(text.slice(text.lastIndexOf(')') + 4).split(' ')[0]) === pid) found.push(Number(name));
+    } catch { /* process vanished */ }
+  }
+  return found;
 }

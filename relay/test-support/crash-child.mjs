@@ -7,7 +7,7 @@ const [file, bootstrapToken, point, mode] = process.argv.slice(2);
 const ownership = await acquireOwnership(file, { purpose: 'crash-test' });
 let armed = mode === 'migrate';
 const hooks = name => { if (armed && name === point) process.kill(process.pid, 'SIGKILL'); };
-const authority = openMembershipAuthority({ ownership, bootstrapToken, hooks });
+const authority = openMembershipAuthority({ ownership, bootstrapToken, hooks, initialize: true });
 armed = true;
 if (mode === 'commit') {
   const core = new RelayCore({ bootstrapToken, state: authority.state(), persist: envelope => authority.commit(envelope) });

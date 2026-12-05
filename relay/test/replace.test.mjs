@@ -104,7 +104,7 @@ test('failed persistence does not replace the credential (NOT_COMMITTED) and kee
 test('response failure after committed authority: replacement is committed and discoverable by reconciliation', async t => {
   const directory = tempDir(t), file = path.join(directory, 'private-membership.json'), bootstrapToken = syntheticBootstrap();
   const ownership = await acquireOwnership(file); t.after(() => ownership.release());
-  const authority = openMembershipAuthority({ ownership, bootstrapToken }), sockets = new Set();
+  const authority = openMembershipAuthority({ ownership, bootstrapToken, initialize: true }), sockets = new Set();
   let cut = false;
   // Drop every client connection right after the transaction commits and before the response is written.
   const core = new RelayCore({ bootstrapToken, state: authority.state(), persist: envelope => {
