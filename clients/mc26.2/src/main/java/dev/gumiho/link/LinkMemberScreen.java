@@ -5,6 +5,7 @@ import net.minecraft.client.gui.components.*;
 import net.minecraft.client.gui.screens.*;
 import net.minecraft.network.chat.Component;
 import java.util.*;
+import java.util.function.Consumer;
 import static dev.gumiho.link.LinkData.*;
 
 /** Member actions are convenience controls; the relay independently authorizes every request. */
@@ -66,49 +67,47 @@ public final class LinkMemberScreen extends Screen {
         String role=proposedRole;
         minecraft.gui.setScreen(new ConfirmScreen(yes -> { minecraft.gui.setScreen(this); if(yes) {
             busy=true; note="Changing role | 역할 변경 중";
-            LinkMod.CLIENT.setRole(target.id(),role,() -> success("Role changed | 역할 변경됨"),this::failure);
+            LinkMod.CLIENT.setRole(target.id(),role,watch("Role changed | 역할 변경됨"));
         }},Component.literal("Change "+target.name()+" to "+role+"?"),
                 Component.literal("The relay enforces your role and immediately re-evaluates sharing permissions.")));
     }
     private void confirmRemove(Member target) {
         minecraft.gui.setScreen(new ConfirmScreen(yes -> { minecraft.gui.setScreen(this); if(yes) {
             busy=true; note="Removing member | 멤버 제거 중";
-            LinkMod.CLIENT.removeMember(target.id(),() -> success("Member removed; their key is revoked"),this::failure);
+            LinkMod.CLIENT.removeMember(target.id(),watch("Member removed; their key is revoked"));
         }},Component.literal("Remove "+target.name()+"?"),
                 Component.literal("Their key, live state, pings and unused invitations are revoked. This cannot be undone here.")));
     }
     private void confirmTransfer(Member target) {
         minecraft.gui.setScreen(new ConfirmScreen(yes -> { minecraft.gui.setScreen(this); if(yes) {
             busy=true; note="Transferring Founder | 창립자 이전 중";
-            LinkMod.CLIENT.transferFounder(target.id(),() -> success("Founder transferred; sessions are refreshing"),this::failure);
+            LinkMod.CLIENT.transferFounder(target.id(),watch("Founder transferred; sessions are refreshing"));
         }},Component.literal("Transfer Founder to "+target.name()+"?"),
                 Component.literal("You become Co-founder. All invitations, pings and live status are cleared. This is a real authority change.")));
     }
     private void confirmRotate() {
         minecraft.gui.setScreen(new ConfirmScreen(yes -> { minecraft.gui.setScreen(this); if(yes) {
             busy=true; note="Rotating private key | 비공개 키 교체 중";
-            LinkMod.CLIENT.rotateToken(this::storeRotatedToken,this::failure);
+            LinkMod.CLIENT.rotateToken(watch("New private key saved | 새 키 저장됨"));
         }},Component.literal("Rotate your private Link key?"),
                 Component.literal("The old key stops immediately. The replacement is saved only in gumiho-link-private.json.")));
     }
-    private void storeRotatedToken(String token) {
-        minecraft.execute(() -> {
-            LinkMod.settings.memberToken=token;
-            try {
-                LinkMod.settings.save(LinkMod.PRIVATE_FILE);
-                LinkMod.CLIENT.sample(LinkMod.capture(minecraft));
-                LinkMod.CLIENT.connect(LinkMod.settings.endpoint,token,LinkMod.settings.sharing);
-                busy=false; note="New private key saved; reconnecting | 새 키 저장됨";
-            } catch(Exception ignored) {
-                minecraft.keyboardHandler.setClipboard(token);
-                LinkMod.CLIENT.disconnect(); busy=false;
-                note="SAVE FAILED: new key copied to clipboard; store it privately before closing";
-            }
-            if(minecraft.gui.screen()==this) rebuildWidgets();
+    /**
+     * Presentation-only observer for one action. The action owns its outcome; closing or replacing this screen revokes the
+     * ticket so a late callback cannot touch this (or any replacement) screen. A rotated key is never handled here:
+     * LinkMod's credential sink persists it even when this screen is already gone.
+     */
+    private final LinkPresentation presentation=new LinkPresentation();
+    private Consumer<LinkAction.Result> watch(String successNote) {
+        return presentation.watch(result -> {
+            busy=false;
+            note=result.outcome()!=LinkAction.Outcome.SUCCESS ? result.message()
+                    : result.type()==LinkAction.Type.ROTATE_TOKEN && result.handoff()!=LinkClient.Handoff.SAVED ? LinkScreen.unsaved(result.handoff())
+                    : successNote;
+            if(minecraft!=null && minecraft.gui.screen()==this) rebuildWidgets();
         });
     }
-    private void success(String message) { minecraft.execute(() -> { busy=false;note=message;if(minecraft.gui.screen()==this)rebuildWidgets(); }); }
-    private void failure(String message) { minecraft.execute(() -> { busy=false;note=message;if(minecraft.gui.screen()==this)rebuildWidgets(); }); }
+    @Override public void removed() { presentation.revoke(); super.removed(); }
     @Override public void tick() {
         super.tick();
         String next=fingerprint();
@@ -149,7 +148,7 @@ public final class LinkMemberScreen extends Screen {
     private int panelHeight() { return Math.min(250,height-8); }
     private int left() { return (width-panelWidth())/2; }
     private int top() { return (height-panelHeight())/2; }
-    @Override public void onClose() { if(!busy)minecraft.gui.setScreen(parent); }
+    @Override public void onClose() { presentation.revoke(); minecraft.gui.setScreen(parent); }
     @Override public boolean isPauseScreen() { return false; }
     @Override public void extractBackground(GuiGraphicsExtractor g,int x,int y,float tick) { }
 }

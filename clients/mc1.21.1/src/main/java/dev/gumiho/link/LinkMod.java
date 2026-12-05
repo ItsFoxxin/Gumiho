@@ -21,7 +21,10 @@ import static dev.gumiho.link.LinkData.*;
 public final class LinkMod {
     public static final LinkClient CLIENT=new LinkClient();
     public static final Path PRIVATE_FILE=FMLPaths.CONFIGDIR.get().resolve("gumiho-link-private.json");
-    public static LinkSettings settings=new LinkSettings();
+    /** Active settings. Only replaced (never mutated in place) once a proposed copy has been validated and persisted. */
+    public static volatile LinkSettings settings=new LinkSettings();
+    /** Advanced whenever the owner-selected credential (endpoint + member key) changes; receipts bind to it. */
+    static final java.util.concurrent.atomic.AtomicLong CREDENTIAL_REVISION=new java.util.concurrent.atomic.AtomicLong();
     public static String fileStatus="";
     public static final int BACKGROUND=0xD0120E0B, ORANGE=0xFFFF7A18, CREAM=0xFFFFE8C2;
     public static final KeyMapping HOLD=new KeyMapping("key.gumiho_link.hold",InputConstants.Type.KEYSYM,GLFW.GLFW_KEY_RIGHT_ALT,"key.categories.gumiho_link");
@@ -30,15 +33,51 @@ public final class LinkMod {
     public LinkMod(IEventBus bus) {
         try { settings=LinkSettings.load(PRIVATE_FILE); }
         catch(Exception ignored) { fileStatus="Private settings unreadable; original file unchanged"; }
+        // Completions and received credentials are delivered on the client thread, outside every Link lock.
+        // No inline fallback: if the executor rejects work the notification waits and is retried each tick.
+        CLIENT.setSettingsRevisionSource(CREDENTIAL_REVISION::get);
+        CLIENT.setCallbackExecutor(task -> { Minecraft c=Minecraft.getInstance(); if(c==null) throw new java.util.concurrent.RejectedExecutionException(); c.execute(task); });
+        CLIENT.setCredentialSink(new LinkCredentialHandoff(OWNER,LinkCredentialHandoff.fileWriter(PRIVATE_FILE)));
         bus.addListener(this::keys);
         NeoForge.EVENT_BUS.addListener(this::tick);
         NeoForge.EVENT_BUS.addListener(this::render);
         // No Minecraft singleton access here: constructor can run before the client exists.
     }
+    private static final LinkCredentialHandoff.Owner OWNER=new LinkCredentialHandoff.Owner() {
+        @Override public LinkSettings active() { return settings; }
+        @Override public void publish(LinkSettings saved) { settings=saved; }
+        @Override public long credentialRevision() { return CREDENTIAL_REVISION.get(); }
+        @Override public void advanceCredentialRevision() { CREDENTIAL_REVISION.incrementAndGet(); }
+        /**
+         * A received key was preserved but not activated. It stays in the client's in-memory ledger and is NEVER copied or
+         * exported automatically; the player recovers it deliberately from the Keys tab. A rotated key that could not be saved
+         * ends the (now revoked) session so nothing keeps running on an unsaved credential.
+         */
+        @Override public void unresolved(long actionId,LinkAction.Type type,LinkClient.Handoff outcome) {
+            if(type==LinkAction.Type.ROTATE_TOKEN && outcome!=LinkClient.Handoff.CONFLICT) CLIENT.disconnect();
+        }
+    };
+    /**
+     * Owner-initiated settings change: the proposal is validated and persisted (read-back verified) BEFORE it becomes active.
+     * A change that only narrows sharing is applied in memory even if the save fails (conservative direction); anything else
+     * stays inactive on failure. Returns true only when persistence is confirmed.
+     */
+    public static boolean commitSettings(LinkSettings proposed) {
+        LinkSettings active=settings;
+        try { proposed.validate(); } catch(RuntimeException invalid) { return false; }
+        boolean credentialChanged=!proposed.endpoint.equals(active.endpoint) || !proposed.memberToken.equals(active.memberToken);
+        boolean narrowing=!credentialChanged && active.sharing.locationRoles().containsAll(proposed.sharing.locationRoles())
+                && active.sharing.statsRoles().containsAll(proposed.sharing.statsRoles());
+        LinkCredentialHandoff.Save saved=LinkCredentialHandoff.fileWriter(PRIVATE_FILE).write(proposed);
+        if(saved==LinkCredentialHandoff.Save.SAVED) { settings=proposed; if(credentialChanged) CREDENTIAL_REVISION.incrementAndGet(); }
+        else if(narrowing) settings=proposed;
+        return saved==LinkCredentialHandoff.Save.SAVED;
+    }
     private void keys(RegisterKeyMappingsEvent e) { e.register(HOLD); e.register(OPTIONS); e.register(PING); }
     private void tick(ClientTickEvent.Post e) {
         Minecraft c=Minecraft.getInstance();
         if(c==null || c.options==null) return;
+        CLIENT.deliverPending();
         if(CLIENT.requested()) CLIENT.sample(capture(c));
         while(OPTIONS.consumeClick()) if(c.screen==null) c.setScreen(new LinkScreen(null));
         while(PING.consumeClick()) if(c.screen==null && c.player!=null) c.setScreen(new LinkScreen(null,2,pingPoint(c)));
