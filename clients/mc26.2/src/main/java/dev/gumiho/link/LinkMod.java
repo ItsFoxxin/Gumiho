@@ -31,10 +31,32 @@ public final class LinkMod {
     public LinkMod(IEventBus bus) {
         try { settings=LinkSettings.load(PRIVATE_FILE); }
         catch(Exception ignored) { fileStatus="Private settings unreadable; original file unchanged"; }
+        // Completions and received credentials are delivered on the client thread, outside every Link lock.
+        CLIENT.setCallbackExecutor(task -> { Minecraft c=Minecraft.getInstance(); if(c!=null) c.execute(task); else task.run(); });
+        CLIENT.setCredentialSink(LinkMod::persistCredential);
         bus.addListener(this::keys);
         NeoForge.EVENT_BUS.addListener(this::tick);
         NeoForge.EVENT_BUS.addListener(this::render);
         // No Minecraft singleton access here: constructor can run before the client exists.
+    }
+    /**
+     * Credential completion ownership (RH-01): a relay-issued member key is stored through the existing private settings
+     * file whether or not the requesting screen or connection revision still exists. Never connects or shares on its own.
+     * This is not the durable pending-credential service (RH-03) and does not recover a lost response.
+     */
+    private static boolean persistCredential(LinkClient.Receipt receipt) {
+        LinkSettings s=settings;
+        s.memberToken=receipt.token();
+        if(receipt.type()==LinkAction.Type.PROVISION) { s.endpoint=receipt.endpoint().toString(); s.sharing=Sharing.none(); }
+        try { s.save(PRIVATE_FILE); }
+        catch(Exception ignored) {
+            Minecraft c=Minecraft.getInstance();
+            if(c!=null) c.keyboardHandler.setClipboard(receipt.token());
+            if(receipt.type()==LinkAction.Type.ROTATE_TOKEN) CLIENT.disconnect();
+            return false;
+        }
+        CLIENT.forgetUnclaimed(receipt.actionId());
+        return true;
     }
     private void keys(RegisterKeyMappingsEvent e) { e.register(HOLD); e.register(OPTIONS); e.register(PING); }
     private void tick(ClientTickEvent.Post e) {

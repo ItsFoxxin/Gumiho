@@ -61,9 +61,12 @@ public final class LinkScreen extends Screen {
             button(x,y+92,w,"Send this point | 이 위치 보내기","WARNING: sends this exact point even when continuous location sharing is OFF. Expires after 30 seconds.",() -> {
                 var current=LinkMod.capture(minecraft).context();
                 if(point==null || pingContext==null || !Objects.equals(pingContext,current)) note="Use the Ping key in the current multiplayer world first";
-                else note=LinkMod.CLIENT.ping(point,KINDS.get(kind),audience)?"Ping queued; shares point even with XYZ OFF":"Connect and choose an audience first";
+                else {
+                    LinkAction action=LinkMod.CLIENT.ping(point,KINDS.get(kind),audience,watch(null));
+                    note=action.admitted()?"Ping queued; shares point even with XYZ OFF":"Connect and choose an audience first";
+                }
             });
-            button(x,y+116,w,"Clear my pings | 내 핑 삭제","Removes your active pings after the next successful request.",() -> note=LinkMod.CLIENT.clearPings()?"Clear queued":"Not connected");
+            button(x,y+116,w,"Clear my pings | 내 핑 삭제","Removes your active pings after the next successful request.",() -> note=LinkMod.CLIENT.clearPings(watch(null)).admitted()?"Clear queued":"Not connected");
         } else {
             button(x,y,half,"< Previous | 이전","Browse every team member even on small screens.",() -> { memberIndex=Math.max(0,memberIndex-1); });
             button(x+half+4,y,half,"Next | 다음 >","",() -> memberIndex++);
@@ -75,7 +78,7 @@ public final class LinkScreen extends Screen {
             Identity identity=LinkMod.CLIENT.identity();
             if(identity!=null && LinkPolicy.canInvite(identity.role()))
                 button(x,y+116,w,"Copy single-use invite | 초대 복사","Grants MEMBER membership; never grants combat features. Clipboard contains a secret invite.",() -> {
-                    note=LinkMod.CLIENT.invite(value -> minecraft.execute(() -> { minecraft.keyboardHandler.setClipboard(value); note="Invite copied; share privately (10 minute expiry)"; }))?"Requesting invite":"Connect first";
+                    note=LinkMod.CLIENT.invite(watch(null)).admitted()?"Requesting invite":"Connect first";
                 });
             else button(x,y+116,w,"Invite requires Officer+ | 초대 권한 필요","Only Founder, Co-founder and Officer roles may create invitations.",() -> note="Your role cannot create invitations");
         }
@@ -115,16 +118,35 @@ public final class LinkScreen extends Screen {
     private void provision() {
         try {
             busy=true; note="Joining / creating; please wait";
-            LinkMod.CLIENT.provision(endpoint,credential,name,team).whenComplete((token,error) -> minecraft.execute(() -> {
-                busy=false;
-                if(error!=null) { note="Join/create failed. Check key, names and relay."; return; }
-                credential=token; LinkMod.settings.memberToken=token; LinkMod.settings.endpoint=endpoint;
-                LinkMod.settings.sharing=Sharing.none();
-                if(save()) note="Member key saved. Sharing OFF. Press Connect.";
-                rebuildWidgets();
-            }));
+            // The received member key is persisted by LinkMod's credential sink even if this screen closes first.
+            LinkMod.CLIENT.provision(endpoint,credential,name,team,watch(null));
         } catch(RuntimeException ignored) { busy=false; note="Paste gli_ invite or glb_ owner key; check relay URL"; }
     }
+    /** Presentation-only observer; revoked when this screen is removed, so stale callbacks never touch a replacement. */
+    private Object ticket;
+    private Consumer<LinkAction.Result> watch(String unused) {
+        Object mine=new Object(); ticket=mine;
+        return result -> {
+            if(ticket!=mine) return;
+            ticket=null; busy=false;
+            if(result.outcome()!=LinkAction.Outcome.SUCCESS) note=result.message();
+            else switch(result.type()) {
+                case PROVISION -> {
+                    if(result.answer()!=null) note="SAVE FAILED: member key copied to clipboard; store it privately";
+                    else { credential=LinkMod.settings.memberToken; endpoint=LinkMod.settings.endpoint; note="Member key saved. Sharing OFF. Press Connect."; }
+                }
+                case INVITE -> {
+                    if(result.answer()!=null) {
+                        minecraft.keyboardHandler.setClipboard(result.answer().get("token").getAsString());
+                        note="Invite copied; share privately (10 minute expiry)";
+                    } else note=result.message();
+                }
+                default -> note=result.message();
+            }
+            if(minecraft!=null && minecraft.gui.screen()==this) rebuildWidgets();
+        };
+    }
+    @Override public void removed() { ticket=null; super.removed(); }
     @Override public void extractRenderState(GuiGraphicsExtractor g,int mx,int my,float partial) {
         super.extractBackground(g,mx,my,partial);
         g.fill(left(),top(),left()+panelWidth(),top()+panelHeight(),LinkMod.BACKGROUND);
@@ -168,7 +190,7 @@ public final class LinkScreen extends Screen {
     private int panelHeight() { return Math.min(250,height-8); }
     private int left() { return (width-panelWidth())/2; }
     private int top() { return (height-panelHeight())/2; }
-    @Override public void onClose() { if(!busy) minecraft.gui.setScreen(parent); }
+    @Override public void onClose() { ticket=null; minecraft.gui.setScreen(parent); }
     @Override public boolean isPauseScreen() { return false; }
     @Override public void extractBackground(GuiGraphicsExtractor g,int x,int y,float tick) { }
 }

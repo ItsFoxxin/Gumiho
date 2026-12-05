@@ -56,6 +56,7 @@ public final class LinkRegressionTest {
         check(LinkPolicy.canTransferFounder("owner","FOUNDER",member,false),"Founder can transfer without Co-founder");
         check(!LinkPolicy.canTransferFounder("owner","FOUNDER",member,true),"existing Co-founder is required transfer target");
         httpLimits();
+        checks+=LinkLifecycleTest.run();
         if(args.length==2) integration(args[0],args[1]);
         System.out.println("Link regression: "+checks+" checks passed"+(args.length==2?" including real Java/Node exchange":" (pure checks; integration not requested)"));
     }
@@ -107,7 +108,7 @@ public final class LinkRegressionTest {
             alice.connect(url.toString(),a,new Sharing(List.of("MEMBER"),List.of()));
             await(() -> member(bob,"Alice")!=null && member(bob,"Alice").location()!=null,"exact role location visibility");
             check(member(bob,"Alice").stats()==null,"stats withheld independently");
-            check(alice.ping(new Position(8,64,9),"HELP",List.of("MEMBER")),"explicit ping queued");
+            check(alice.ping(new Position(8,64,9),"HELP",List.of("MEMBER")).admitted(),"explicit ping queued");
             await(() -> !bob.view().pings().isEmpty(),"teammate receives ping");
             http.request(url,a,"PUT","/v1/members/"+bid+"/role",json("{\"role\":\"INNER_CIRCLE\"}"));
             await(() -> member(bob,"Alice")!=null && member(bob,"Alice").location()==null && bob.view().pings().isEmpty(),"role change removes location and ping");

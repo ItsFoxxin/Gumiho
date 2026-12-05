@@ -115,11 +115,47 @@ The relay stores token hashes and membership, not live telemetry. There is no en
 
 Both native builds run existing combat, projectile, bridge, HUD, preset and startup regressions.
 Link tests cover endpoint restrictions, bounded response bodies, no redirects, private settings,
-local TTL expiry and a real Java-client/Node-relay exchange (independent audiences, role changes,
+local TTL expiry, the RH-01 action-lifecycle suite (see below) and a real Java-client/Node-relay exchange (independent audiences, role changes,
 pings, context changes, frozen game feed, disconnect, credential revocation).
 The 31-check relay suite covers all 25 role audience pairs, cross-team isolation,
 epoch/sequence handling, limits, Founder transfer, production startup, trusted-proxy
 validation, verified backups, offline key recovery and membership storage rollback.
+
+## Link action lifecycle (RH-01)
+
+Every management, ping, invite and provisioning request is a `LinkAction` owned by `LinkClient`, not by the screen.
+Each action ends in exactly one local terminal outcome: `REJECTED`, `CANCELLED`, `SUCCESS`, `FAILED` or `UNKNOWN`.
+`UNKNOWN` means a transmitted request could not be confirmed; no outcome implies exactly-once remote mutation.
+Closing a screen only detaches its observer; the result stays on the action and a Link credential received from the relay is
+handed to the credential sink (LinkMod saves it to the existing private settings file) whatever screen or connection exists.
+Action-local relay rejections (403/404/400, ordinary 409, ping/invite 429) keep the session, roster and backoff untouched.
+Authentication failures, relay/server errors, malformed answers and lost transport results keep the previous conservative
+teardown, and a lost credential-bearing result is typed `UNCERTAIN_CREDENTIAL`.
+
+The `LinkLifecycleTest` suite runs inside `linkRegression` (so inside `check`) against a synthetic loopback relay; it needs no
+Node, Minecraft, network or credentials. It covers local queue rejection, queued cancellation, context/disconnect invalidation,
+observer detach, duplicate suppression, observer exceptions and reentry, lost mutation responses, rotation uncertainty,
+credential preservation across revision/context/disconnect, shutdown ownership, late responses, 401/5xx handling and the
+no-implicit-connect provisioning rule. Not covered, deliberately: durable pending-credential recovery (RH-03), recoverable
+invitation/founder provisioning (RH-07) and any live Minecraft screen behavior.
+
+### Interfaces proposed for RH-03 and RH-07 (not yet owner-accepted)
+
+- Submission: `LinkClient.<action>(..., Consumer<LinkAction.Result> observer)` returns a `LinkAction` (never null); a local refusal is
+  already terminal with `admitted()==false`. `provision(endpoint, credential, name, team, observer)` for glb_/gli_ credentials.
+- Identity: `LinkAction` carries `id`, `type`, `connectionGeneration`, `contextGeneration`, `credentialBinding` (credential class only,
+  never a secret) and `state` (QUEUED, TRANSMITTED, TERMINAL). `Result` carries outcome, `LinkError.Kind`, HTTP status, bounded relay
+  code and `transmitted`.
+- Observers: `LinkAction.observe(consumer)` returns a `Subscription` with `detach()`; late attach receives the stored result once.
+  `setCallbackExecutor(Executor)` selects the thread (the client thread in LinkMod); callbacks never run under a lifecycle lock.
+- Credential completion: `setCredentialSink(CredentialSink)`; `accept(Receipt)` returns true once persisted. A failed or absent
+  sink leaves the `Receipt` in an in-memory, bounded `unclaimedCredentials()` list. RH-03 should replace the sink with its durable
+  pending-credential service and keep the Receipt shape; this in-memory list is not persistence.
+- Typed errors: `LinkError.classify(Throwable, credentialBearing)` yields kind, status, code, `delivered` and `outcome()`.
+  RH-03 and RH-07 should treat `UNCERTAIN_CREDENTIAL` as "relay authority unknown; do not retry blindly".
+- Invalidation: `connect`, `disconnect`, context change, stalled game feed and `close` cancel only queued actions
+  (`CANCELLED`, reason code); a transmitted action always reports its own result.
+- Capability/authority metadata: not consumed yet; RH-02 has not published a protocol contract to consume.
 
 Reproduce Java/relay integration from either source project with:
 
