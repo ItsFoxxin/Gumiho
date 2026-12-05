@@ -6,7 +6,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { RelayCore, RelayError, credential } from '../src/core.mjs';
-import { checkRestore, createBackup } from '../src/backup.mjs';
+import * as backupModule from '../src/backup.mjs';
+import * as storageModule from '../src/storage.mjs';
+import { createBackup, verifyBackup } from '../src/backup.mjs';
 import { rotateMemberOffline } from '../src/operator.mjs';
 import { OUTCOME, openMembershipAuthority, readMembershipFile } from '../src/storage.mjs';
 import { acquireOwnership, LOCK_FILENAME } from '../src/storage-lock.mjs';
@@ -91,34 +93,50 @@ test('F1: a different schema v1 file next to unfinished migration evidence needs
   await assert.rejects(reopen(t, f), e => e.code === 'migration_evidence_conflict');
 });
 
-test('F1: managed restore gate refuses schema v1 and older-revision backups, accepts only non-older same-store backups', async t => {
+const backupCli = fileURLToPath(new URL('../src/backup.mjs', import.meta.url));
+const runCli = args => new Promise(resolve => {
+  const child = spawn(process.execPath, [backupCli, ...args], { stdio: ['ignore', 'pipe', 'pipe'] }); let out = '', err = '';
+  child.stdout.on('data', d => { out += d; }); child.stderr.on('data', d => { err += d; });
+  child.once('exit', code => resolve({ code, out, err }));
+});
+for (const [label, advance] of [
+  ['credential replacement', (core, f) => core.operatorReplaceCredential(f.owner.memberId, credential())],
+  ['member removal', (core, f) => { const token = credential(); core.operatorReplaceCredential(f.owner.memberId, token);
+    const bob = core.join(core.invite(token).token, { displayName: 'Bob' }); core.remove(token, bob.memberId); }]
+]) test(`F1: a backup taken before ${label} can never be authorized for installation; restoration is unsupported`, async t => {
   const f = await productionFixture(t);
   const backups = path.join(f.root, 'backups'); fs.mkdirSync(backups, { mode: 0o700 });
-  const older = await createBackup(f.configFile, backups);
+  const earlier = await createBackup(f.configFile, backups);                         // 1. backup at revision N
+  const verified = verifyBackup(earlier);
+  assert.equal(verified.authority.revision, '2');
+  const cli = await runCli(['verify', earlier]);
+  assert.equal(cli.code ?? 0, 0);
+  assert.match(cli.out, /INTEGRITY verified/); assert.match(cli.out, /NOT authorization to restore/); assert.match(cli.out, /unsupported until RH-06/);
+  assert.doesNotMatch(cli.out, /RESTORABLE|safe to restore/i);
   const ctx = await openAuthority(t, { file: f.membershipFile, bootstrapToken: f.bootstrapToken });
-  ctx.core.operatorReplaceCredential(f.owner.memberId, credential());        // revision advances; older backup is now historical
+  advance(ctx.core, f);                                                              // 2. authority advances
+  const advanced = { digest: ctx.authority.digest(), revision: ctx.authority.identity().revision, file: fs.readFileSync(f.membershipFile) };
   await ctx.release();
-  let result = await checkRestore(f.configFile, older);
-  assert.equal(result.restorable, false); assert.match(result.reasons.join(), /older than committed authority/);
-  await new Promise(resolve => setTimeout(resolve, 5));
-  const current = await createBackup(f.configFile, backups);
-  assert.equal((await checkRestore(f.configFile, current)).restorable, true);
-  // Schema v1 backup (as produced by baseline builds) is never restorable over a hardened store.
-  const v1Dir = path.join(backups, 'v1'); fs.mkdirSync(v1Dir, { mode: 0o700 });
-  const v1 = { version: 1, teams: [] }; void v1;
-  const manifest = JSON.parse(fs.readFileSync(path.join(current, 'manifest.json'), 'utf8'));
-  fs.copyFileSync(path.join(current, 'private-bootstrap.json'), path.join(v1Dir, 'private-bootstrap.json')); fs.chmodSync(path.join(v1Dir, 'private-bootstrap.json'), 0o600);
-  const v1Membership = { version: 1, teams: JSON.parse(fs.readFileSync(path.join(current, 'private-membership.json'), 'utf8')).teams.map(team => ({ ...team, invites: [] })) };
-  const v1Bytes = Buffer.from(JSON.stringify(v1Membership));
-  fs.writeFileSync(path.join(v1Dir, 'private-membership.json'), v1Bytes, { mode: 0o600 });
-  fs.writeFileSync(path.join(v1Dir, 'manifest.json'), JSON.stringify({ protocol: 1, createdAt: manifest.createdAt, bootstrap: manifest.bootstrap,
-    membership: { file: 'private-membership.json', sha256: sha256(v1Bytes) } }), { mode: 0o600 });
-  result = await checkRestore(f.configFile, v1Dir);
-  assert.equal(result.restorable, false); assert.match(result.reasons.join(), /schema v1/);
-  // And the gate cannot be used while the relay owns the store.
-  const relay = startRelay(t, f.configFile); assert.deepEqual(await relay.ready, { listening: true });
-  assert.equal((await checkRestore(f.configFile, current)).restorable, false);
-  relay.child.kill('SIGTERM'); await relay.exit;
+  assert.ok(Number(advanced.revision) > 2);
+  // 3. no supported command authorizes installing the earlier backup
+  assert.equal(backupModule.checkRestore, undefined); assert.equal(storageModule.assessRestore, undefined);
+  for (const args of [['check-restore', f.configFile, earlier], ['restore', f.configFile, earlier]]) {
+    const result = await runCli(args);
+    assert.notEqual(result.code, 0); assert.match(result.err, /Usage: backup\.mjs create .* \| verify/);
+    assert.doesNotMatch(result.out, /RESTORABLE/);
+  }
+  const docs = fs.readFileSync(fileURLToPath(new URL('../OPERATIONS.md', import.meta.url)), 'utf8');
+  assert.doesNotMatch(docs, /check-restore|RESTORABLE/);
+  assert.match(docs, /Restoring membership authority is unsupported until the approved RH-06 procedure exists/);
+  // 4. current authority is untouched by every attempt
+  const after = await openAuthority(t, { file: f.membershipFile, bootstrapToken: f.bootstrapToken });
+  assert.equal(after.authority.digest(), advanced.digest); assert.deepEqual(fs.readFileSync(f.membershipFile), advanced.file);
+  assert.throws(() => after.core.session(f.owner.token), e => e.status === 401);   // revoked credential stays revoked
+  await after.release();
+  // 5. historical schema v1 restoration stays rejected (see the unsafe_downgrade tests above)
+  const v1 = Buffer.from(JSON.stringify({ version: 1, teams: [] }));
+  fs.writeFileSync(f.membershipFile, v1, { mode: 0o600 });
+  await assert.rejects(openAuthority(t, { file: f.membershipFile, bootstrapToken: f.bootstrapToken }), e => e.code === 'unsafe_downgrade' || e.code === 'invalid_store');
 });
 
 // ================================================================== Finding 2: classification
@@ -420,4 +438,159 @@ await rotateMemberOffline(${JSON.stringify(r.f.configFile)}, ${JSON.stringify(r.
   assert.equal(await eventually(() => r.run({})), r.output);
   assert.equal(JSON.parse(fs.readFileSync(r.output, 'utf8')).token, token);
   assert.equal(await r.authenticates(token), true);
+});
+
+// ================================================================== Finding 2 (second pass): interrupted finalization
+const patchFs = (name, decide) => {
+  const original = fs[name];
+  fs[name] = (...args) => decide(original, ...args);
+  return () => { fs[name] = original; };
+};
+const isDirectoryFd = fd => { try { return fs.fstatSync(fd).isDirectory(); } catch { return false; } };
+/** Replaces the Founder's credential; `fault` runs the real commit under an injected failure and returns the classified result. */
+async function finalizing(t, fault) {
+  const f = setup(t); let arm = null;
+  const ctx = await reopen(t, f, { hooks: name => { if (arm) arm(name); } });
+  const founder = ctx.core.createTeam(f.bootstrapToken, { teamName: 'T', displayName: 'Founder' });
+  const next = credential();
+  const disarm = fault?.(f, hook => { arm = hook; }) ?? (() => {});
+  let result;
+  try { result = (() => { try { ctx.core.replaceCredential(founder.token, { replacementToken: next }); return 'COMMITTED'; } catch (e) { return e.code; } })(); }
+  finally { disarm(); }
+  const disk = { intent: fs.existsSync(f.intentFile), previous: listDir(f.directory).filter(n => n.endsWith('.previous')),
+    staged: listDir(f.directory).filter(n => n.endsWith('.staged')), healthy: ctx.core.healthy, state: ctx.authority.health().state };
+  await ctx.release();
+  return { f, founder, next, result, disk };
+}
+/** After restart: new credential works, the revoked one does not, no recovery residue remains, and a further restart is a no-op. */
+async function assertRecovered(t, { f, founder, next }) {
+  for (let restart = 0; restart < 2; restart++) {
+    const ctx = await reopen(t, f);
+    assert.equal(ctx.core.session(next).self.id, founder.memberId);
+    denied(() => ctx.core.session(founder.token), 401, 'unauthorized');
+    assert.deepEqual(listDir(f.directory), ['.gumiho-membership.identity.json', '.gumiho-membership.lock', 'private-membership.json']);
+    await ctx.release();
+  }
+}
+const failAt = point => (f, set) => { set(name => { if (name === point) throw new Error('injected ' + point); }); };
+
+test('F2: failure before intent removal is uncertain; restart completes with the previous evidence validated', async t => {
+  const r = await finalizing(t, failAt('before-finalize'));
+  assert.equal(r.result, 'commit_uncertain'); assert.equal(r.disk.healthy, false); assert.equal(r.disk.state, 'UNHEALTHY');
+  assert.equal(r.disk.intent, true); assert.equal(r.disk.previous.length, 1);
+  await assertRecovered(t, r);
+});
+test('F2: intent removed, then the real directory fsync fails: uncertain; orphaned previous evidence is validated on restart', async t => {
+  const r = await finalizing(t, f => {
+    let intentGone = false;
+    const restoreUnlink = patchFs('unlinkSync', (original, file, ...rest) => { const out = original(file, ...rest); if (file === f.intentFile) intentGone = true; return out; });
+    const restoreSync = patchFs('fsyncSync', (original, fd, ...rest) => { if (intentGone && isDirectoryFd(fd)) { intentGone = false; throw new Error('EIO fsync(directory)'); } return original(fd, ...rest); });
+    return () => { restoreUnlink(); restoreSync(); };
+  });
+  assert.equal(r.result, 'commit_uncertain'); assert.equal(r.disk.healthy, false);
+  assert.equal(r.disk.intent, false, 'the intent really was removed'); assert.equal(r.disk.previous.length, 1, 'previous evidence survives the intent');
+  await assertRecovered(t, r);
+});
+test('F2: failure during previous-state evidence cleanup is uncertain, never acknowledged, and recovers', async t => {
+  const r = await finalizing(t, f => {
+    const restore = patchFs('unlinkSync', (original, file, ...rest) => { if (String(file).endsWith('.previous')) throw new Error('EIO unlink(previous)'); return original(file, ...rest); });
+    return restore;
+  });
+  assert.equal(r.result, 'commit_uncertain'); assert.equal(r.disk.healthy, false);
+  assert.equal(r.disk.intent, false); assert.equal(r.disk.previous.length, 1);
+  await assertRecovered(t, r);
+});
+for (const point of ['before-previous-cleanup', 'after-previous-unlink', 'after-intent-unlink']) test(`F2: injected failure at ${point} is uncertain and restart-safe`, async t => {
+  const r = await finalizing(t, failAt(point));
+  assert.equal(r.result, 'commit_uncertain'); assert.equal(r.disk.healthy, false);
+  await assertRecovered(t, r);
+});
+test('F2: a valid completed transaction leaves no recovery evidence and is acknowledged as committed', async t => {
+  const r = await finalizing(t, null);
+  assert.equal(r.result, 'COMMITTED'); assert.equal(r.disk.healthy, true);
+  assert.deepEqual(r.disk.previous, []); assert.equal(r.disk.intent, false);
+  await assertRecovered(t, r);
+});
+test('F2: SIGKILL between intent removal and directory synchronization / cleanup leaves recoverable, validated evidence', async t => {
+  for (const point of ['after-intent-unlink', 'before-previous-cleanup', 'after-previous-unlink']) {
+    const f = setup(t);
+    const result = await new Promise(resolve => spawn(process.execPath, [new URL('../test-support/crash-child.mjs', import.meta.url).pathname, f.file, f.bootstrapToken, point, 'commit'], { stdio: 'ignore' })
+      .once('exit', (code, signal) => resolve({ code, signal })));
+    assert.equal(result.signal, 'SIGKILL', point);
+    const ctx = await eventually(() => reopen(t, f));
+    assert.equal(ctx.core.exportState().teams.length, 1, point);
+    assert.deepEqual(listDir(f.directory), ['.gumiho-membership.identity.json', '.gumiho-membership.lock', 'private-membership.json'], point);
+    await ctx.release();
+  }
+});
+
+/** Installed next state + preserved previous evidence + no intent (the interrupted-finalization shape). */
+async function orphaned(t) {
+  const r = await finalizing(t, failAt('after-intent-unlink'));
+  const previousName = r.disk.previous[0], previousFile = path.join(r.f.directory, previousName);
+  return { ...r, previousFile, previousBytes: fs.readFileSync(previousFile), currentBytes: fs.readFileSync(r.f.file) };
+}
+test('F2: contradictory or insufficient previous evidence fails closed and is preserved (never discarded as a stray)', async t => {
+  const retarget = (bytes, patch) => { const value = JSON.parse(bytes); patch(value); return Buffer.from(JSON.stringify(value)); };
+  const cases = {
+    'previous revision does not precede the installed state': (o, v) => retarget(v, s => { s.revision = '7'; }),
+    'previous belongs to another store': (o, v) => retarget(v, s => { s.storeId = ID(55); }),
+    'previous bound to another bootstrap authority': (o, v) => retarget(v, s => { s.bootstrapFingerprint = 'd'.repeat(64); }),
+    'previous is corrupt': () => Buffer.from('{"version":2'),
+    'previous drops a provisioning record the installed state kept': (o, v) => retarget(v, s => { s.provisioning.records = [record(1)]; }),
+    'previous is a schema v1 file': () => Buffer.from(JSON.stringify({ version: 1, teams: [] }))
+  };
+  for (const [label, make] of Object.entries(cases)) {
+    const o = await orphaned(t);
+    let bytes = make(o, o.previousBytes);
+    if (label.includes('drops a provisioning')) {          // installed state must contain a record that previous lacks removed -> invert: put record in previous only
+      bytes = retarget(o.previousBytes, s => { s.provisioning.records = [record(1)]; });
+    }
+    fs.writeFileSync(o.previousFile, bytes, { mode: 0o600 });
+    await assert.rejects(reopen(t, o.f), e => ['contradictory_evidence', 'invalid_store', 'bootstrap_mismatch'].includes(e.code), label);
+    assert.ok(fs.existsSync(o.previousFile), `${label}: evidence preserved`);
+    assert.deepEqual(fs.readFileSync(o.f.file), o.currentBytes, `${label}: authority untouched`);
+  }
+  const missing = await orphaned(t);
+  fs.unlinkSync(missing.f.file);
+  await assert.rejects(reopen(t, missing.f), e => e.code === 'membership_missing');
+  assert.ok(fs.existsSync(missing.previousFile));
+  const foreign = await orphaned(t);                       // an intent that does not own the orphaned previous file
+  fs.writeFileSync(foreign.f.intentFile, JSON.stringify({ version: 1, transactionId: ID(1), storeId: ID(2), previous: null,
+    next: { revision: '1', digest: 'a'.repeat(64) }, stagedFile: `.gumiho-membership.${ID(1)}.staged` }), { mode: 0o600 });
+  await assert.rejects(reopen(t, foreign.f), e => ['contradictory_evidence', 'missing_staged'].includes(e.code));
+  assert.ok(fs.existsSync(foreign.previousFile));
+});
+test('F2: previous evidence identical to the current state is residue of a never-installed transaction and is removed', async t => {
+  const o = await orphaned(t);
+  fs.writeFileSync(o.previousFile, o.currentBytes, { mode: 0o600 });
+  const ctx = await reopen(t, o.f);
+  assert.equal(ctx.core.session(o.next).self.id, o.founder.memberId);
+  assert.ok(!fs.existsSync(o.previousFile));
+});
+test('F2: repeated restarts and recovery interrupted mid-cleanup converge without losing revocation', async t => {
+  const o = await orphaned(t);
+  let restore = patchFs('unlinkSync', (original, file, ...rest) => { if (String(file).endsWith('.previous')) throw new Error('EIO during recovery'); return original(file, ...rest); });
+  try { await assert.rejects(reopen(t, o.f), /EIO during recovery/); } finally { restore(); }
+  assert.ok(fs.existsSync(o.previousFile), 'evidence kept when cleanup is interrupted');
+  // interrupted intent recovery as well
+  const i = await finalizing(t, failAt('before-finalize'));
+  restore = patchFs('unlinkSync', (original, file, ...rest) => { if (String(file) === i.f.intentFile) throw new Error('EIO intent'); return original(file, ...rest); });
+  try { await assert.rejects(reopen(t, i.f), /EIO intent/); } finally { restore(); }
+  assert.ok(fs.existsSync(i.f.intentFile));
+  await assertRecovered(t, o);
+  await assertRecovered(t, i);
+});
+test('F2: the relay refuses to start (no authenticated service) while interrupted-finalization evidence is contradictory', async t => {
+  const f = await productionFixture(t);
+  const ctx = await openAuthority(t, { file: f.membershipFile, bootstrapToken: f.bootstrapToken, hooks: name => { if (name === 'after-intent-unlink') throw new Error('x'); } });
+  assert.throws(() => ctx.core.operatorReplaceCredential(f.owner.memberId, credential()), e => e.code === 'commit_uncertain');
+  await ctx.release();
+  const previous = fs.readdirSync(f.directory).find(n => n.endsWith('.previous'));
+  fs.writeFileSync(path.join(f.directory, previous), '{"version":2', { mode: 0o600 });
+  const relay = startRelay(t, f.configFile), result = await relay.ready;
+  assert.equal(result.listening, false); assert.equal(result.code, 1);
+  assert.match(relay.stderr(), /invalid_store|contradictory_evidence/);
+  await assert.rejects(fetch(`http://127.0.0.1:${f.port}/health`));
+  assert.ok(fs.existsSync(path.join(f.directory, previous)));
 });

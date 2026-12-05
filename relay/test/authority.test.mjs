@@ -160,7 +160,7 @@ test('invalid schema v1 content aborts migration without touching the file', asy
 
 // ------------------------------------------------------------------ persistence outcomes and fault injection
 const PRE_INTENT = ['before-stage-sync', 'before-intent'];
-const POST_INTENT = ['before-intent-sync', 'after-intent', 'before-replace', 'after-replace', 'before-finalize', 'after-intent-unlink'];
+const POST_INTENT = ['before-intent-sync', 'after-intent', 'before-replace', 'after-replace', 'before-finalize', 'after-intent-unlink', 'before-previous-cleanup', 'after-previous-unlink'];
 const failingAt = point => name => { if (name === point) throw new Error('injected ' + point); };
 async function armed(t, f) {
   let point = null;

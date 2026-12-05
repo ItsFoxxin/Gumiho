@@ -16,7 +16,8 @@ import { isOwnership } from './storage-lock.mjs';
 export const OUTCOME = PERSIST_OUTCOMES;
 export const INTENT_FILENAME = '.gumiho-membership.intent.json';
 export const IDENTITY_FILENAME = '.gumiho-membership.identity.json';
-const STRAY = /^\.gumiho-membership\.[a-f0-9-]{36}\.(?:staged|intent-tmp|previous)$/;
+const STRAY = /^\.gumiho-membership\.[a-f0-9-]{36}\.(?:staged|intent-tmp)$/;
+const PREVIOUS = /^\.gumiho-membership\.([a-f0-9-]{36})\.previous$/;
 const MIGRATION_PENDING = /^\.gumiho-membership\.pre-v2\.[a-f0-9]{16}\.bak$/;
 const MIGRATION_SEALED = /^\.gumiho-membership\.pre-v2\.[a-f0-9]{16}\.committed$/;
 const intentPattern = /^\.gumiho-membership\.[a-f0-9-]{36}\.staged$/;
@@ -55,6 +56,7 @@ export function inheritDirectoryOwner(handle, directory) {
     fs.fchownSync(handle, uid, gid);
   }
 }
+const unlinkIfPresent = file => { try { fs.unlinkSync(file); } catch (failure) { if (failure.code !== 'ENOENT') throw failure; } };
 const unlinkQuiet = file => { try { fs.unlinkSync(file); } catch { /* best effort */ } };
 
 // ---------------------------------------------------------------- parsing / migration
@@ -147,7 +149,7 @@ const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
  *   a brand-new store is created only in a directory that holds no authority evidence at all.
  * @param hooks optional fault-injection callback invoked with a point name; may throw or kill the process
  *   (points: before-stage-sync, before-intent, before-intent-sync, after-intent, before-replace, after-replace,
- *   before-finalize, after-intent-unlink). Never wired to configuration; for tests only.
+ *   before-finalize, after-intent-unlink, before-previous-cleanup, after-previous-unlink). Never wired to configuration; for tests only.
  */
 export function openMembershipAuthority({ ownership, bootstrapToken, clock = Date.now, hooks = () => {}, initialize = false }) {
   if (!isOwnership(ownership)) throw new AuthorityError('ownership_required', 'Managed exclusive storage ownership is required');
@@ -212,10 +214,15 @@ export function openMembershipAuthority({ ownership, bootstrapToken, clock = Dat
       fs.unlinkSync(intentFile);
       hooks('after-intent-unlink');
       sync();
+      // The previous-state evidence outlives the intent until the intent removal is durable; startup validates an orphaned
+      // previous file against the installed state. COMMITTED is acknowledged only once cleanup is durable as well.
+      hooks('before-previous-cleanup');
+      unlinkIfPresent(previousFile);
+      hooks('after-previous-unlink');
+      sync();
     } catch (failure) {
       unhealthy = failure; return { outcome: OUTCOME.COMMIT_UNCERTAIN, error: failure };
     }
-    unlinkQuiet(previousFile);
     current = structuredClone(next); currentDigest = digestBytes(bytes);
     return { outcome: OUTCOME.COMMITTED };
   };
@@ -256,22 +263,59 @@ export function openMembershipAuthority({ ownership, bootstrapToken, clock = Dat
       nextEnvelope = nextOf(stagedBytes);
     }
     // A matching digest is not enough: the accepted authority transition rules must hold.
+    if (previousParsed === null) { if (nextEnvelope.revision !== '1') contradiction('Initial state must have revision 1'); }
+    else {
+      if (previousParsed.schema === 2 && previousParsed.envelope.revision !== intent.previous.revision) contradiction('Previous revision does not match the intent');
+      if (previousParsed.schema === 1 && intent.previous.revision !== '0') contradiction('Previous revision does not match the intent');
+      validateStep(previousParsed, nextEnvelope);
+    }
+    if (!installed) { fs.renameSync(stagedFile, target); sync(); }
+    ensureIdentityMarker(directory, intent.storeId);
+    fs.unlinkSync(intentFile);
+    sync();                                   // intent removal durable before any supporting evidence is removed
+    unlinkQuiet(stagedFile); unlinkIfPresent(previousFile);
+    sync();
+  };
+
+  /** Transition rules between a preserved previous state and its successor (shared by intent and orphan recovery). */
+  const validateStep = (previousParsed, nextEnvelope) => {
+    const contradiction = message => refuse('contradictory_evidence', message);
     try {
-      if (previousParsed === null) { if (nextEnvelope.revision !== '1') contradiction('Initial state must have revision 1'); }
-      else if (previousParsed.schema === 2) {
-        if (previousParsed.envelope.revision !== intent.previous.revision) contradiction('Previous revision does not match the intent');
-        validateTransition(previousParsed.envelope, nextEnvelope);
-      } else {
+      if (previousParsed.schema === 2) validateTransition(previousParsed.envelope, nextEnvelope);
+      else {
         const expected = migrateV1ToV2(previousParsed.legacy, { bootstrapToken, storeId: nextEnvelope.storeId, generation: nextEnvelope.generation });
-        if (intent.previous.revision !== '0' || nextEnvelope.generation !== 1 || !deepEqual(expected.teams, nextEnvelope.teams) ||
+        if (nextEnvelope.revision !== '1' || nextEnvelope.generation !== 1 || !deepEqual(expected.teams, nextEnvelope.teams) ||
             !deepEqual(expected.provisioning, nextEnvelope.provisioning) || expected.bootstrapFingerprint !== nextEnvelope.bootstrapFingerprint)
           contradiction('Migrated state is not equivalent to the previous schema v1 state');
       }
     } catch (failure) { if (failure instanceof SchemaError) contradiction(failure.message); throw failure; }
-    if (!installed) { fs.renameSync(stagedFile, target); sync(); }
-    ensureIdentityMarker(directory, intent.storeId);
-    fs.unlinkSync(intentFile);
-    unlinkQuiet(stagedFile); unlinkQuiet(previousFile);
+  };
+
+  /**
+   * Previous-state evidence with no intent: either residue of a transaction that never installed (previous == current),
+   * or a finalization interrupted after the intent was removed. The latter is validated like any transaction before
+   * the evidence is discarded; anything else fails closed and is preserved.
+   */
+  const recoverOrphans = () => {
+    const orphans = names().filter(name => PREVIOUS.test(name));
+    if (!orphans.length) return;
+    if (fs.existsSync(intentFile)) refuse('contradictory_evidence', 'Previous-state evidence does not belong to the pending intent');
+    const currentBytes = readRegular(target);
+    if (currentBytes === null) refuse('membership_missing', 'Previous-state evidence exists but the membership state is missing');
+    for (const name of orphans) {
+      const previousFile = path.join(directory, name), previousBytes = readRegular(previousFile);
+      if (previousBytes === null) continue;
+      if (digestBytes(previousBytes) !== digestBytes(currentBytes)) {
+        const previousParsed = parseMembershipBytes(previousBytes, { bootstrapToken, clock });
+        const parsed = parseMembershipBytes(currentBytes, { bootstrapToken, clock });
+        if (parsed.schema !== 2) refuse('contradictory_evidence', 'Installed state is not a schema v2 successor of the preserved previous state');
+        validateStep(previousParsed, parsed.envelope);
+        if (previousParsed.schema === 2 && parsed.envelope.storeId !== previousParsed.envelope.storeId)
+          refuse('contradictory_evidence', 'Store identity differs from the preserved previous state');
+        ensureIdentityMarker(directory, parsed.envelope.storeId);
+      }
+      unlinkIfPresent(previousFile);
+    }
     sync();
   };
 
@@ -287,6 +331,7 @@ export function openMembershipAuthority({ ownership, bootstrapToken, clock = Dat
 
   // ---- startup recovery (exclusive ownership held, before any authenticated service)
   recoverIntent();
+  recoverOrphans();
   for (const name of names()) if (STRAY.test(name)) unlinkQuiet(path.join(directory, name));
   const bytes = readRegular(target), marker = readIdentityMarker(directory);
   const pendingBackups = names().filter(name => MIGRATION_PENDING.test(name));
@@ -334,21 +379,4 @@ export function openMembershipAuthority({ ownership, bootstrapToken, clock = Dat
       return result.outcome;
     }
   });
-}
-
-/**
- * Restore gate for the manual restoration procedure. A backup may only be reinstated when it is a schema v2 copy
- * of this very store at this generation whose revision is not older than the committed authority; anything
- * older would reactivate revoked credentials or removed members and is refused.
- */
-export function assessRestore(current, backup) {
-  const reasons = [];
-  if (backup.schema !== 2) reasons.push('schema v1 backup: historical authority cannot be restored over a hardened store');
-  else {
-    if (backup.envelope.storeId !== current.storeId) reasons.push('backup belongs to a different store identity');
-    if (backup.envelope.generation !== current.generation) reasons.push('backup is from a different authority generation');
-    if (parseRevision(backup.envelope.revision) < parseRevision(current.revision))
-      reasons.push('backup revision is older than committed authority (would reactivate revoked credentials or removed members)');
-  }
-  return { restorable: reasons.length === 0, reasons };
 }

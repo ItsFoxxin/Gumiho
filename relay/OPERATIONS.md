@@ -48,17 +48,16 @@ do not place them in a normal shared Proxmox backup store without access control
 
 ## Restore
 
-There is no restore command, and restoring historical membership is **not** a routine operation: it reactivates credentials revoked
-after the backup and resurrects removed members. See *One-way migration boundary and rollback* under *Storage authority*.
+**Restoring membership authority is unsupported until the approved RH-06 procedure exists.** There is no restore command and no
+supported or documented copy-back procedure. A backup is a historical snapshot: installing it reactivates credentials replaced or
+revoked since it was taken and resurrects removed members, and nothing can make that safe by checking the backup beforehand, because
+authority can advance between a check and an install. Do not install a backup over a live or recoverable store.
 
-1. Verify the selected backup with `backup.mjs verify`.
-2. Stop the service: `systemctl stop gumiho-link`.
-3. Run `backup.mjs check-restore /etc/gumiho-link/relay.json <backup-dir>`. Proceed only on `RESTORABLE` (a schema v2 backup of this
-   store that is not older than the committed state). On `REFUSED`, stop: historical reinstatement is controlled authority
-   reconstruction (owner decision, RH-06) and requires reissuing every member credential.
-4. Keep a copy of the current `/var/lib/gumiho-link` directory (including dot files) before replacing anything.
-5. Copy the verified files into `/var/lib/gumiho-link` owned by `gumiho-link:gumiho-link` mode 0600, never leaving a stale
-   `.gumiho-membership.intent.json` / `.staged` / `.previous` mix behind, then start the service and run both health checks.
+`backup.mjs verify` proves **integrity** (files intact, schema valid, bootstrap binding) and prints the schema and revision for
+diagnosis. It says nothing about **freshness** and is never authorization to restore. If membership authority is destroyed, that is
+controlled authority reconstruction (an owner decision under RH-06) in which **every member credential must be treated as
+compromised and reissued** before the relay is opened. Privileged manual replacement of the authority files, and whole-volume rollback,
+are unsupported and not detected by this software.
 
 Live tactical data is never restored; every restart creates a new protocol epoch and clients refresh.
 
@@ -153,6 +152,13 @@ and its absence cannot be proven, or any later step fails (intent directory sync
 finalization, cleanup), the outcome is COMMIT_UNCERTAIN: the relay becomes unhealthy and restart recovery decides. An out-of-band change
 to the membership file is also COMMIT_UNCERTAIN. Ownership is re-verified before staging, before the replacement and before finalization.
 
+Finalization order: remove the intent, synchronize the directory, remove the previous-state evidence, synchronize again; only then is
+COMMITTED acknowledged. The previous-state evidence therefore outlives the intent until the intent removal is durable. If a crash or
+failure leaves the installed next state with preserved previous-state evidence and no intent, startup validates that pair exactly like an
+interrupted transaction (store identity, bootstrap binding, schema, invariants, revision and transition rules) before deleting the
+evidence, and refuses to start (evidence preserved) if it does not hold. Previous-state evidence equal to the current state is residue of a
+transaction that never installed and is removed.
+
 ### One-way migration boundary and rollback
 Schema v1 -> v2 is **one-way**. Migration happens automatically on first start with this build through the same durable transaction,
 keeps team and member identifiers, roles and credential hashes, creates the store identity, generation 1, revision 1 and the bootstrap
@@ -162,10 +168,8 @@ fingerprint, and **invalidates all outstanding invitations**. Afterwards:
   Retrying an *unfinished* migration (no marker, no sealed record) is the only supported v1 handling.
 - A previous relay build cannot read a v2 file (it fails closed), so rolling the application back is **not supported** and there is no
   rollback procedure that preserves authority. Fix forward.
-- `backup.mjs check-restore <relay-config> <backup-dir>` is the restore gate. It requires exclusive ownership and recovered current
-  authority and prints RESTORABLE only for a schema v2 backup of the same store and generation whose revision is not older than the
-  committed authority; every historical backup is REFUSED. There is no restore command, and restoring by hand over a store that
-  fails the gate is unsupported.
+- There is no restore command or procedure (see *Restore*). `backup.mjs verify` output is diagnostic only: integrity, not freshness, and never
+  permission to install a backup.
 - If a historical state genuinely has to be reinstated (for example the current store is destroyed), that is controlled authority
   reconstruction, not a restore: it needs an explicit owner decision and the RH-06 recovery procedure, and **every member credential must
   be treated as compromised and reissued** before the relay is opened, because credentials replaced or revoked after the backup become
@@ -213,7 +217,7 @@ explicit initialization (`initialize: true`) or migration; throws `AuthorityErro
 `commit(nextEnvelope) -> 'COMMITTED' | 'NOT_COMMITTED' | 'COMMIT_UNCERTAIN'` (never throws). Validation or any failure before
 the intent is durable gives NOT_COMMITTED (staged residue removed); any failure after it gives COMMIT_UNCERTAIN and the authority
 refuses further commits until restart recovery. `parseMembershipBytes`, `readMembershipFile(file, {bootstrapToken})` (read-only
-validation of a non-authoritative copy), `migrateV1ToV2` and `OUTCOME` are also exported. `assessRestore(current, backup)` is the restore gate. `hooks(point)` is test-only fault
+validation of a non-authoritative copy), `migrateV1ToV2` and `OUTCOME` are also exported. `hooks(point)` is test-only fault
 injection (`before-stage-sync, before-intent, before-intent-sync, after-intent, before-replace, after-replace, before-finalize, after-intent-unlink`) and is never wired to configuration.
 
 **`core.mjs`**. `new RelayCore({bootstrapToken, state?, persist?, clock?})` takes a v2 envelope; `persist(nextEnvelope)` returns
