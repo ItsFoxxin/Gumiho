@@ -1,7 +1,13 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { SchemaError, bootstrapFingerprint, nextRevision, newEnvelope, validateEnvelope } from './membership-schema.mjs';
 
 export const ROLES = Object.freeze(['FOUNDER', 'COFOUNDER', 'INNER_CIRCLE', 'OFFICER', 'MEMBER']);
 export const LIVE_MS = 5000, PING_MS = 30000, INVITE_MS = 600000;
+/** Operational capabilities of this relay build. Provisioning capabilities stay reserved until RH-07. */
+export const CAPABILITIES = Object.freeze(['credential-replace-v1']);
+export const RESERVED_CAPABILITIES = Object.freeze(['recoverable-join-v1', 'recoverable-founder-v1']);
+export const PERSIST_OUTCOMES = Object.freeze({ COMMITTED: 'COMMITTED', NOT_COMMITTED: 'NOT_COMMITTED',
+  COMMIT_UNCERTAIN: 'COMMIT_UNCERTAIN' });
 export class RelayError extends Error {
   constructor(status, code) { super(code); this.status = status; this.code = code; }
 }
@@ -70,20 +76,102 @@ const tokenHash = (token, prefix = 'gl1') => {
   return hash(token);
 };
 
+/** Client-generated replacement credential: canonical gl1 format, 32 decoded bytes, minimal entropy sanity. */
+const replacementCredential = value => {
+  if (typeof value !== 'string' || !/^gl1_[A-Za-z0-9_-]{43}$/.test(value)) fail(400, 'invalid_replacement');
+  const body = value.slice(4), bytes = Buffer.from(body, 'base64url');
+  if (bytes.length !== 32 || bytes.toString('base64url') !== body || new Set(bytes).size < 16)
+    fail(400, 'invalid_replacement');
+  return value;
+};
+
+/** Restores and strictly validates the team payload. Used by RelayCore, storage recovery and migration. */
+export function restoreTeams(teamsData, clock = Date.now) {
+  const teams = new Map();
+  if (!Array.isArray(teamsData) || teamsData.length > 32) fail(400, 'invalid_store');
+  const seenIds = new Set(), seenHashes = new Set();
+  const remember = (set, value) => { if (set.has(value)) fail(400, 'invalid_store'); set.add(value); return value; };
+  const digest = value => {
+    if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) fail(400, 'invalid_store');
+    return remember(seenHashes, value);
+  };
+  for (const item of teamsData) {
+    object(item, ['id', 'name', 'members', 'invites']);
+    if (!Array.isArray(item.members) || item.members.length < 1 || item.members.length > 10 ||
+        !Array.isArray(item.invites) || item.invites.length > 10) fail(400, 'invalid_store');
+    const team = { id: remember(seenIds, uuid(item.id)), name: label(item.name),
+      members: new Map(), invites: new Map(), pings: new Map() };
+    for (const data of item.members) {
+      object(data, ['id', 'name', 'role', 'tokenHash']);
+      if (!ROLES.includes(data.role)) fail(400, 'invalid_store');
+      const member = { id: remember(seenIds, uuid(data.id)), name: label(data.name),
+        role: data.role, tokenHash: digest(data.tokenHash), sequence: 0, live: null, lastPingAt: -Infinity };
+      if ([...team.members.values()].some(m => m.name.toLowerCase() === member.name.toLowerCase()))
+        fail(400, 'invalid_store');
+      team.members.set(member.id, member);
+    }
+    if ([...team.members.values()].filter(m => m.role === 'FOUNDER').length !== 1 ||
+        [...team.members.values()].filter(m => m.role === 'COFOUNDER').length > 1) fail(400, 'invalid_store');
+    for (const data of item.invites) {
+      object(data, ['id', 'tokenHash', 'issuerId', 'expiresAt']);
+      const issuerId = uuid(data.issuerId), issuer = team.members.get(issuerId);
+      if (!issuer || !['FOUNDER', 'COFOUNDER', 'OFFICER'].includes(issuer.role)) fail(400, 'invalid_store');
+      const invite = { id: remember(seenIds, uuid(data.id)), tokenHash: digest(data.tokenHash),
+        issuerId, expiresAt: integer(data.expiresAt, 0, Number.MAX_SAFE_INTEGER) };
+      if (invite.expiresAt > clock()) team.invites.set(invite.id, invite);
+    }
+    teams.set(team.id, team);
+  }
+  return teams;
+}
+
 /** Bounded private-team state. Telemetry never enters persisted membership state. */
 export class RelayCore {
   #teams = new Map();
   #bootstrapHash;
   #clock;
   #persist;
+  #meta;
+  #unhealthy = null;
+  /**
+   * @param state schema v2 membership envelope (see membership-schema.mjs) or null for a fresh in-memory store.
+   * @param persist (nextEnvelope) => undefined | 'COMMITTED' | 'NOT_COMMITTED' | 'COMMIT_UNCERTAIN'
+   *   | { outcome }. A throw counts as NOT_COMMITTED. Durable relays pass authority.commit.
+   */
   constructor({ bootstrapToken, clock = Date.now, persist = () => {}, state = null } = {}) {
     this.#bootstrapHash = tokenHash(bootstrapToken, 'glb');
     this.#clock = clock;
     this.#persist = persist;
     this.epoch = randomUUID();
-    if (state !== null) this.#restore(state);
+    const fingerprint = bootstrapFingerprint(bootstrapToken);
+    if (state === null) {
+      this.#meta = newEnvelope({ bootstrapToken, storeId: randomUUID() });
+    } else {
+      try { validateEnvelope(state); } catch (failure) {
+        if (failure instanceof SchemaError) fail(400, 'invalid_store');
+        throw failure;
+      }
+      if (state.bootstrapFingerprint !== fingerprint) fail(400, 'invalid_store');
+      this.#meta = { storeId: state.storeId, generation: state.generation, revision: state.revision,
+        bootstrapFingerprint: state.bootstrapFingerprint, provisioning: structuredClone(state.provisioning) };
+      this.#teams = restoreTeams(state.teams, clock);
+    }
   }
+  /** Authority identity exposed additively through health and authenticated sessions. */
+  get authority() {
+    return { storeId: this.#meta.storeId, generation: this.#meta.generation, revision: this.#meta.revision };
+  }
+  get healthy() { return this.#unhealthy === null; }
+  get unhealthyReason() { return this.#unhealthy; }
+  /** Shared unhealthy authority state: clears credentials, sessions, pings and publications. */
+  markUnhealthy(reason = 'commit_uncertain') {
+    if (this.#unhealthy !== null) return;
+    this.#unhealthy = reason;
+    this.#teams = new Map();
+  }
+  #guard() { if (this.#unhealthy !== null) fail(503, 'commit_uncertain'); }
   #auth(token) {
+    this.#guard();
     const digest = tokenHash(token);
     for (const team of this.#teams.values())
       for (const member of team.members.values())
@@ -96,16 +184,28 @@ export class RelayCore {
     return target;
   }
   #transaction(action) {
+    this.#guard();
     const before = structuredClone(this.#teams);
-    try {
-      const result = action();
-      this.#persist(this.exportState());
-      return result;
-    } catch (error) {
+    let result;
+    try { result = action(); } catch (error) {
       this.#teams = before;
       if (error instanceof RelayError) throw error;
       throw new RelayError(503, 'storage_unavailable');
     }
+    const nextRevisionValue = nextRevision(this.#meta.revision);
+    let outcome;
+    try {
+      const returned = this.#persist(this.exportState(nextRevisionValue));
+      outcome = returned === undefined ? PERSIST_OUTCOMES.COMMITTED : (returned?.outcome ?? returned);
+    } catch { outcome = PERSIST_OUTCOMES.NOT_COMMITTED; }
+    if (outcome === PERSIST_OUTCOMES.COMMITTED) { this.#meta.revision = nextRevisionValue; return result; }
+    if (outcome === PERSIST_OUTCOMES.NOT_COMMITTED) {
+      this.#teams = before;
+      throw new RelayError(503, 'storage_unavailable');
+    }
+    // COMMIT_UNCERTAIN or an unrecognized outcome: never restore old authority; suspend everything.
+    this.markUnhealthy('commit_uncertain');
+    throw new RelayError(503, 'commit_uncertain');
   }
   #fresh(member) {
     return member.live && this.#clock() - member.live.updatedAt < LIVE_MS;
@@ -136,6 +236,7 @@ export class RelayCore {
   }
   #viewMember(member) { return { id: member.id, name: member.name, role: member.role }; }
   createTeam(token, input) {
+    this.#guard();
     const supplied = tokenHash(token, 'glb');
     if (!timingSafeEqual(Buffer.from(supplied, 'hex'), Buffer.from(this.#bootstrapHash, 'hex')))
       fail(401, 'unauthorized');
@@ -155,7 +256,45 @@ export class RelayCore {
     const { team, member } = this.#auth(token);
     return { protocol: 1, epoch: this.epoch, team: { id: team.id, name: team.name },
       self: this.#viewMember(member), nextSequence: member.sequence + 1, liveTtlMs: LIVE_MS,
-      sharing: member.live?.sharing ?? { locationRoles: [], statsRoles: [] } };
+      sharing: member.live?.sharing ?? { locationRoles: [], statsRoles: [] },
+      authority: this.authority, capabilities: [...CAPABILITIES] };
+  }
+  /** Non-mutating authentication for requests that must be rejected before any legacy mutation. */
+  verifyMember(token) { this.#auth(token); return true; }
+  verifyInvite(token) {
+    this.#guard(); this.sweep();
+    const digest = tokenHash(token, 'gli');
+    for (const team of this.#teams.values())
+      for (const invite of team.invites.values()) if (invite.tokenHash === digest) return true;
+    fail(401, 'unauthorized');
+  }
+  verifyBootstrap(token) {
+    this.#guard();
+    const supplied = tokenHash(token, 'glb');
+    if (!timingSafeEqual(Buffer.from(supplied, 'hex'), Buffer.from(this.#bootstrapHash, 'hex'))) fail(401, 'unauthorized');
+    return true;
+  }
+  #collides(digest) {
+    for (const team of this.#teams.values())
+      for (const member of team.members.values()) if (member.tokenHash === digest) return true;
+    return false;
+  }
+  /** POST /v1/me/token/replace: commits the hash of client-generated credential B; one active credential. */
+  replaceCredential(token, input) {
+    const { member } = this.#auth(token);
+    object(input, ['replacementToken']);
+    const digest = hash(replacementCredential(input.replacementToken));
+    if (this.#collides(digest)) fail(409, 'credential_collision');
+    return this.#transaction(() => { member.tokenHash = digest; return { ok: true }; });
+  }
+  /** Offline operator recovery only (never routed over HTTP). */
+  operatorReplaceCredential(memberId, newToken) {
+    this.#guard();
+    const target = [...this.#teams.values()].map(team => team.members.get(uuid(memberId))).find(Boolean);
+    if (!target) fail(404, 'not_found');
+    const digest = hash(replacementCredential(newToken));
+    if (this.#collides(digest)) fail(409, 'credential_collision');
+    return this.#transaction(() => { target.tokenHash = digest; return { memberId: target.id }; });
   }
   invite(token) {
     this.sweep();
@@ -177,6 +316,7 @@ export class RelayCore {
     return this.#transaction(() => { team.invites.delete(id); return { ok: true }; });
   }
   join(inviteToken, input) {
+    this.#guard();
     this.sweep();
     const digest = tokenHash(inviteToken, 'gli');
     object(input, ['displayName']); label(input.displayName);
@@ -319,48 +459,14 @@ export class RelayCore {
       }));
     return { protocol: 1, epoch: this.epoch, serverTime: now, members, pings };
   }
-  exportState() {
-    return { version: 1, teams: [...this.#teams.values()].map(team => ({
-      id: team.id, name: team.name,
-      members: [...team.members.values()].map(({ id, name, role, tokenHash }) => ({ id, name, role, tokenHash })),
-      invites: [...team.invites.values()].map(invite => ({ ...invite }))
-    })) };
-  }
-  #restore(state) {
-    object(state, ['version', 'teams']);
-    if (state.version !== 1 || !Array.isArray(state.teams) || state.teams.length > 32) fail(400, 'invalid_store');
-    const seenIds = new Set(), seenHashes = new Set();
-    const remember = (set, value) => { if (set.has(value)) fail(400, 'invalid_store'); set.add(value); return value; };
-    const digest = value => {
-      if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) fail(400, 'invalid_store');
-      return remember(seenHashes, value);
-    };
-    for (const item of state.teams) {
-      object(item, ['id', 'name', 'members', 'invites']);
-      if (!Array.isArray(item.members) || item.members.length < 1 || item.members.length > 10 ||
-          !Array.isArray(item.invites) || item.invites.length > 10) fail(400, 'invalid_store');
-      const team = { id: remember(seenIds, uuid(item.id)), name: label(item.name),
-        members: new Map(), invites: new Map(), pings: new Map() };
-      for (const data of item.members) {
-        object(data, ['id', 'name', 'role', 'tokenHash']);
-        if (!ROLES.includes(data.role)) fail(400, 'invalid_store');
-        const member = { id: remember(seenIds, uuid(data.id)), name: label(data.name),
-          role: data.role, tokenHash: digest(data.tokenHash), sequence: 0, live: null, lastPingAt: -Infinity };
-        if ([...team.members.values()].some(m => m.name.toLowerCase() === member.name.toLowerCase()))
-          fail(400, 'invalid_store');
-        team.members.set(member.id, member);
-      }
-      if ([...team.members.values()].filter(m => m.role === 'FOUNDER').length !== 1 ||
-          [...team.members.values()].filter(m => m.role === 'COFOUNDER').length > 1) fail(400, 'invalid_store');
-      for (const data of item.invites) {
-        object(data, ['id', 'tokenHash', 'issuerId', 'expiresAt']);
-        const issuerId = uuid(data.issuerId), issuer = team.members.get(issuerId);
-        if (!issuer || !['FOUNDER', 'COFOUNDER', 'OFFICER'].includes(issuer.role)) fail(400, 'invalid_store');
-        const invite = { id: remember(seenIds, uuid(data.id)), tokenHash: digest(data.tokenHash),
-          issuerId, expiresAt: integer(data.expiresAt, 0, Number.MAX_SAFE_INTEGER) };
-        if (invite.expiresAt > this.#clock()) team.invites.set(invite.id, invite);
-      }
-      this.#teams.set(team.id, team);
-    }
+  exportState(revision = this.#meta.revision) {
+    return { version: 2, storeId: this.#meta.storeId, generation: this.#meta.generation, revision,
+      bootstrapFingerprint: this.#meta.bootstrapFingerprint,
+      provisioning: structuredClone(this.#meta.provisioning),
+      teams: [...this.#teams.values()].map(team => ({
+        id: team.id, name: team.name,
+        members: [...team.members.values()].map(({ id, name, role, tokenHash }) => ({ id, name, role, tokenHash })),
+        invites: [...team.invites.values()].map(invite => ({ ...invite }))
+      })) };
   }
 }

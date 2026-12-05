@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { RelayCore } from './core.mjs';
 import { loadBootstrap, loadRelayConfig } from './config.mjs';
-import { membershipStore } from './storage.mjs';
+import { openMembershipAuthority, readMembershipFile } from './storage.mjs';
+import { acquireOwnership } from './storage-lock.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const privateWrite = (filename, value) => fs.writeFileSync(filename, value, { flag: 'wx', mode: 0o600 });
@@ -22,49 +22,63 @@ export function verifyBackup(backupDirectory) {
   const bootstrapFile = path.join(root, manifest.bootstrap.file), bootstrapBytes = fs.readFileSync(bootstrapFile);
   if (sha256(bootstrapBytes) !== manifest.bootstrap.sha256) throw new Error('Bootstrap backup hash mismatch');
   const bootstrapToken = loadBootstrap(bootstrapFile);
-  let state = null;
+  let parsed = null;
   if (manifest.membership !== null) {
-    if (Object.keys(manifest.membership).sort().join(',') !== 'file,sha256' ||
+    // Legacy (schema v1) manifests carry {file, sha256}; schema v2 manifests add authority metadata.
+    const keys = Object.keys(manifest.membership).sort().join(',');
+    const extended = keys === 'file,generation,revision,schema,sha256,storeId';
+    if ((keys !== 'file,sha256' && !extended) ||
         manifest.membership.file !== 'private-membership.json' || !/^[a-f0-9]{64}$/.test(manifest.membership.sha256))
       throw new Error('Invalid membership backup manifest');
     const membershipFile = path.join(root, manifest.membership.file), bytes = fs.readFileSync(membershipFile);
     if (sha256(bytes) !== manifest.membership.sha256) throw new Error('Membership backup hash mismatch');
-    state = membershipStore(membershipFile).load();
+    parsed = readMembershipFile(membershipFile, { bootstrapToken });
+    if (extended && (parsed.schema !== manifest.membership.schema || (parsed.schema === 2 &&
+        (parsed.envelope.storeId !== manifest.membership.storeId || parsed.envelope.revision !== manifest.membership.revision ||
+         parsed.envelope.generation !== manifest.membership.generation))))
+      throw new Error('Membership backup authority metadata mismatch');
   }
-  new RelayCore({ bootstrapToken, state });
-  return Object.freeze({ root, createdAt: manifest.createdAt, hasMembership: state !== null });
+  return Object.freeze({ root, createdAt: manifest.createdAt, hasMembership: parsed !== null,
+    schema: parsed?.schema ?? null, authority: parsed?.schema === 2 ? { storeId: parsed.envelope.storeId,
+      generation: parsed.envelope.generation, revision: parsed.envelope.revision } : null });
 }
 
-export function createBackup(configFile, destinationRoot) {
+/**
+ * Requires exclusive storage ownership: the relay (or any other authority owner) must be stopped.
+ * Recovery of an interrupted transaction happens first, so the copied file is committed authority.
+ */
+export async function createBackup(configFile, destinationRoot) {
   const config = loadRelayConfig(configFile); directory(destinationRoot);
-  const bootstrapToken = loadBootstrap(config.bootstrapFile), store = membershipStore(config.membershipFile);
-  const state = store.load(); new RelayCore({ bootstrapToken, state });
-  const stamp = new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-');
-  const target = path.join(path.resolve(destinationRoot), 'gumiho-link-' + stamp);
-  fs.mkdirSync(target, { mode: 0o700 });
+  const bootstrapToken = loadBootstrap(config.bootstrapFile);
+  const ownership = await acquireOwnership(config.membershipFile, { purpose: 'backup' });
   try {
-    const bootstrapBytes = fs.readFileSync(config.bootstrapFile);
-    privateWrite(path.join(target, 'private-bootstrap.json'), bootstrapBytes);
-    let membership = null;
-    if (state !== null) {
-      const membershipBytes = fs.readFileSync(config.membershipFile);
+    const authority = openMembershipAuthority({ ownership, bootstrapToken }), state = authority.state();
+    const stamp = new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-');
+    const target = path.join(path.resolve(destinationRoot), 'gumiho-link-' + stamp);
+    fs.mkdirSync(target, { mode: 0o700 });
+    try {
+      const bootstrapBytes = fs.readFileSync(config.bootstrapFile);
+      privateWrite(path.join(target, 'private-bootstrap.json'), bootstrapBytes);
+      const membershipBytes = fs.readFileSync(ownership.membershipFile);
+      if (sha256(membershipBytes) !== authority.digest()) throw new Error('Membership state changed during backup');
       privateWrite(path.join(target, 'private-membership.json'), membershipBytes);
-      membership = { file: 'private-membership.json', sha256: sha256(membershipBytes) };
+      const membership = { file: 'private-membership.json', sha256: sha256(membershipBytes), schema: 2,
+        storeId: state.storeId, generation: state.generation, revision: state.revision };
+      const manifest = { protocol: 1, createdAt: new Date().toISOString(),
+        bootstrap: { file: 'private-bootstrap.json', sha256: sha256(bootstrapBytes) }, membership };
+      privateWrite(path.join(target, 'manifest.json'), JSON.stringify(manifest, null, 2));
+      verifyBackup(target);
+      return target;
+    } catch (failure) {
+      for (const name of fs.readdirSync(target)) fs.unlinkSync(path.join(target, name));
+      fs.rmdirSync(target); throw failure;
     }
-    const manifest = { protocol: 1, createdAt: new Date().toISOString(),
-      bootstrap: { file: 'private-bootstrap.json', sha256: sha256(bootstrapBytes) }, membership };
-    privateWrite(path.join(target, 'manifest.json'), JSON.stringify(manifest, null, 2));
-    verifyBackup(target);
-    return target;
-  } catch (failure) {
-    for (const name of fs.readdirSync(target)) fs.unlinkSync(path.join(target, name));
-    fs.rmdirSync(target); throw failure;
-  }
+  } finally { await ownership.release(); }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const [command, first, second] = process.argv.slice(2);
-  if (command === 'create' && first && second) console.log('Verified backup created at ' + createBackup(first, second));
+  if (command === 'create' && first && second) console.log('Verified backup created at ' + await createBackup(first, second));
   else if (command === 'verify' && first && !second) console.log('Backup verified: ' + verifyBackup(first).root);
   else throw new Error('Usage: backup.mjs create <relay-config> <destination-dir> | verify <backup-dir>');
 }

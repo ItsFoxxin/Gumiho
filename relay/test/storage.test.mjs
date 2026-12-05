@@ -1,21 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { membershipStore } from '../src/storage.mjs';
-import { RelayCore, credential } from '../src/core.mjs';
+import { RelayCore } from '../src/core.mjs';
+import { openAuthority, syntheticBootstrap, tempDir } from '../test-support/authority.mjs';
 
-test('atomic membership save/restore retains identities but not credentials or live telemetry', t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gumiho-link-test-'));
-  t.after(() => {
-    for (const filename of fs.readdirSync(directory)) fs.unlinkSync(path.join(directory, filename));
-    fs.rmdirSync(directory);
-  });
-  const file = path.join(directory, 'private-membership.json'), store = membershipStore(file);
-  assert.equal(store.load(), null);
-  const bootstrapToken = credential('glb');
-  const core = new RelayCore({ bootstrapToken, persist: state => store.save(state) });
+test('atomic membership save/restore retains identities but not credentials or live telemetry', async t => {
+  const directory = tempDir(t), file = path.join(directory, 'private-membership.json');
+  const bootstrapToken = syntheticBootstrap();
+  const { core, authority, release } = await openAuthority(t, { file, bootstrapToken });
   const owner = core.createTeam(bootstrapToken, { teamName: 'Team', displayName: 'Owner' });
   const invite = core.invite(owner.token);
   const bob = core.join(invite.token, { displayName: 'Bob' });
@@ -27,8 +20,12 @@ test('atomic membership save/restore retains identities but not credentials or l
   assert.ok(!persisted.includes(invite.token));
   assert.ok(!persisted.includes('location'));
   assert.ok(!persisted.includes('serverKey'));
-  const restored = new RelayCore({ bootstrapToken, state: store.load() });
+  assert.equal(authority.identity().revision, '4'); // init + createTeam + invite + join
+  const restored = new RelayCore({ bootstrapToken, state: authority.state() });
   assert.equal(restored.session(bob.token).self.name, 'Bob');
   assert.equal(restored.snapshot(owner.token).members.every(m => !m.online && m.location === null), true);
-  assert.equal(fs.readdirSync(directory).length, 1);
+  await release();
+  // Only the membership file, the immutable lock file and the identity marker remain; no staged/intent files.
+  assert.deepEqual(fs.readdirSync(directory).sort(),
+    ['.gumiho-membership.identity.json', '.gumiho-membership.lock', 'private-membership.json']);
 });

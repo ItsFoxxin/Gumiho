@@ -23,7 +23,7 @@ present on your Proxmox host. Start the LXC and reserve its address in DHCP.
 
 Inside the container:
 
-1. Install Node.js 24 or newer and Caddy from their maintained package sources.
+1. Install Node.js 24 or newer and Caddy from their maintained package sources, plus `util-linux` (`flock`), which the relay needs for exclusive membership storage ownership.
 2. Copy/extract this relay bundle to a temporary directory.
 3. Run `sh deploy/proxmox-lxc/install.sh` as root. It installs files but deliberately does not start the service.
 4. Replace `link.example.com` in `/etc/gumiho-link/relay.json` with the exact public DNS name.

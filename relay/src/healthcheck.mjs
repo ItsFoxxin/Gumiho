@@ -14,8 +14,9 @@ export function healthcheck(configFile, timeout = 3000) {
       response.on('end', () => {
         try {
           const parsed = JSON.parse(body);
-          if (response.statusCode !== 200 || size > 1024 || parsed.ok !== true || parsed.protocol !== 1)
-            throw new Error('Unhealthy relay response');
+          if (response.statusCode !== 200 || size > 1024 || parsed.ok !== true || parsed.protocol !== 1 ||
+              parsed.authority?.state !== 'HEALTHY')
+            throw new Error(parsed.error === 'commit_uncertain' ? 'Relay authority is unhealthy (commit_uncertain)' : 'Unhealthy relay response');
           resolve(parsed);
         } catch (failure) { reject(failure); }
       });

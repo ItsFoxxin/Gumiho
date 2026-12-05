@@ -11,9 +11,10 @@ import { loadBootstrap, loadRelayConfig, normalizePublicHost } from '../src/conf
 import { credential, RelayCore } from '../src/core.mjs';
 import { healthcheck } from '../src/healthcheck.mjs';
 import { listMembers, rotateMemberOffline } from '../src/operator.mjs';
-import { membershipStore } from '../src/storage.mjs';
+import { readMembershipFile } from '../src/storage.mjs';
+import { openAuthority } from '../test-support/authority.mjs';
 
-function fixture(t) {
+async function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gumiho-link-ops-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const bootstrapFile = path.join(root, 'private-bootstrap.json');
@@ -21,17 +22,17 @@ function fixture(t) {
   const backupRoot = path.join(root, 'backups'); fs.mkdirSync(backupRoot, { mode: 0o700 });
   const bootstrapToken = credential('glb');
   fs.writeFileSync(bootstrapFile, JSON.stringify({ bootstrapToken }), { mode: 0o600 });
-  const store = membershipStore(membershipFile);
-  const core = new RelayCore({ bootstrapToken, persist: state => store.save(state) });
+  const { core, release } = await openAuthority(t, { file: membershipFile, bootstrapToken });
   const owner = core.createTeam(bootstrapToken, { teamName: 'Foxes', displayName: 'Owner' });
+  await release();
   const configFile = path.join(root, 'relay.json');
   fs.writeFileSync(configFile, JSON.stringify({ bootstrapFile, membershipFile, port: 18891,
     publicHosts: ['link.example.test'], trustProxy: true }));
   return { root, bootstrapFile, membershipFile, backupRoot, bootstrapToken, owner, configFile };
 }
 
-test('production config and private bootstrap parsing are strict', t => {
-  const f = fixture(t), config = loadRelayConfig(f.configFile);
+test('production config and private bootstrap parsing are strict', async t => {
+  const f = await fixture(t), config = loadRelayConfig(f.configFile);
   assert.equal(config.port, 18891);
   assert.deepEqual(config.publicHosts, ['link.example.test']);
   assert.equal(loadBootstrap(f.bootstrapFile), f.bootstrapToken);
@@ -44,10 +45,12 @@ test('production config and private bootstrap parsing are strict', t => {
   assert.throws(() => loadRelayConfig(bad));
 });
 
-test('verified backups contain membership only and detect tampering', t => {
-  const f = fixture(t), backup = createBackup(f.configFile, f.backupRoot);
+test('verified backups contain membership only and detect tampering', async t => {
+  const f = await fixture(t), backup = await createBackup(f.configFile, f.backupRoot);
   const verified = verifyBackup(backup);
   assert.equal(verified.hasMembership, true);
+  assert.equal(verified.schema, 2);
+  assert.equal(verified.authority.revision, '2');
   const membership = fs.readFileSync(path.join(backup, 'private-membership.json'), 'utf8');
   assert.ok(!membership.includes(f.owner.token));
   assert.ok(!membership.includes('location'));
@@ -56,12 +59,13 @@ test('verified backups contain membership only and detect tampering', t => {
 });
 
 test('offline member recovery rotates a key without printing or weakening membership', async t => {
-  const f = fixture(t);
-  assert.equal(listMembers(f.configFile)[0].role, 'FOUNDER');
+  const f = await fixture(t);
+  assert.equal((await listMembers(f.configFile))[0].role, 'FOUNDER');
   const output = path.join(f.root, 'private-recovery.json');
   await rotateMemberOffline(f.configFile, f.owner.memberId, output, 'ROTATE_MEMBER_KEY');
   const replacement = JSON.parse(fs.readFileSync(output, 'utf8')).token;
-  const restored = new RelayCore({ bootstrapToken: f.bootstrapToken, state: membershipStore(f.membershipFile).load() });
+  const restored = new RelayCore({ bootstrapToken: f.bootstrapToken,
+    state: readMembershipFile(f.membershipFile, { bootstrapToken: f.bootstrapToken }).envelope });
   assert.throws(() => restored.session(f.owner.token), failure => failure.status === 401);
   assert.equal(restored.session(replacement).self.role, 'FOUNDER');
   await assert.rejects(rotateMemberOffline(f.configFile, f.owner.memberId,
@@ -69,7 +73,7 @@ test('offline member recovery rotates a key without printing or weakening member
 });
 
 test('production config starts loopback service and the bounded health checker accepts it', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   const port = await new Promise((resolve, reject) => {
     const server = net.createServer(); server.once('error', reject);
     server.listen(0, '127.0.0.1', () => { const selected = server.address().port; server.close(() => resolve(selected)); });
@@ -87,7 +91,9 @@ test('production config starts loopback service and the bounded health checker a
       if (data.toString().includes('production relay listening')) { clearTimeout(timer); resolve(); }
     });
   });
-  assert.deepEqual(await healthcheck(f.configFile), { ok: true, protocol: 1 });
+  const health = await healthcheck(f.configFile);
+  assert.equal(health.ok, true); assert.equal(health.protocol, 1);
+  assert.equal(health.authority.state, 'HEALTHY'); assert.deepEqual(health.capabilities, ['credential-replace-v1']);
   child.kill('SIGTERM');
   const result = await new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal }))); stopped = true;
   if (process.platform === 'win32') assert.equal(result.signal, 'SIGTERM');

@@ -290,7 +290,11 @@ test('malformed input, forged fields and invalid sequences fail closed without c
 test('malformed stored membership cannot introduce extra founders, identities or private state', () => {
   const f = fixture(), clean = f.core.exportState();
   for (const mutate of [
-    state => { state.version = 2; },
+    state => { state.version = 3; },
+    state => { state.version = 1; },
+    state => { state.bootstrapFingerprint = 'f'.repeat(64); },
+    state => { state.revision = '01'; },
+    state => { state.provisioning.records.push({ id: 'x' }); },
     state => { state.teams[0].members[0].role = 'MEMBER'; },
     state => { state.teams[0].members[0].location = point; },
     state => { state.teams[0].members.push({ ...state.teams[0].members[0] }); }

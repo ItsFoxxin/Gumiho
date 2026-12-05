@@ -14,6 +14,11 @@ if [ "$NODE_MAJOR" -lt 24 ]; then
   exit 1
 fi
 
+if ! command -v flock >/dev/null 2>&1 || { [ ! -x /usr/bin/flock ] && [ ! -x /bin/flock ]; }; then
+  echo "util-linux flock is required for exclusive membership storage ownership." >&2
+  exit 1
+fi
+
 if ! id gumiho-link >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/gumiho-link --shell /usr/sbin/nologin gumiho-link
 fi

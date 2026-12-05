@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-import { RelayError } from './core.mjs';
+import { CAPABILITIES, RelayError } from './core.mjs';
 
 export const MAX_BODY = 16384;
 const error = (status, code) => new RelayError(status, code);
@@ -95,14 +95,28 @@ export function createRelayServer(core, { clock = Date.now, allowedHosts = [], t
       const url = new URL(req.url, 'http://127.0.0.1');
       if (url.search || req.url.length > 256) throw error(400, 'invalid_path');
       const path = url.pathname, method = req.method;
-      if (path === '/health' && method === 'GET') { send(res, 200, { ok: true, protocol: 1 }); return; }
+      if (path === '/health' && method === 'GET') {
+        const { storeId, generation } = core.authority;
+        if (!core.healthy) {
+          send(res, 503, { ok: false, protocol: 1, error: 'commit_uncertain',
+            authority: { storeId, generation, state: 'UNHEALTHY' } });
+          return;
+        }
+        send(res, 200, { ok: true, protocol: 1, authority: { storeId, generation, state: 'HEALTHY' },
+          capabilities: [...CAPABILITIES] });
+        return;
+      }
+      // Authenticated operations are suspended while committed authority cannot be established.
+      if (!core.healthy) throw error(503, 'commit_uncertain');
       const auth = token(req);
       limits.accept('token:' + createHash('sha256').update(auth).digest('hex'), 360);
+      // Legacy unrecoverable mutations (RH-02, A2/D2): authenticate without mutating, then refuse
+      // before any credential replacement, membership creation or invitation consumption.
       if (path === '/v1/teams' && method === 'POST') {
-        send(res, 201, core.createTeam(auth, await jsonBody(req))); return;
+        await jsonBody(req); core.verifyBootstrap(auth); throw error(409, 'credential_upgrade_required');
       }
       if (path === '/v1/join' && method === 'POST') {
-        send(res, 201, core.join(auth, await jsonBody(req))); return;
+        await jsonBody(req); core.verifyInvite(auth); throw error(409, 'credential_upgrade_required');
       }
       if (path === '/v1/session' && method === 'GET') { send(res, 200, core.session(auth)); return; }
       if (path === '/v1/snapshot' && method === 'GET') { send(res, 200, core.snapshot(auth)); return; }
@@ -113,7 +127,10 @@ export function createRelayServer(core, { clock = Date.now, allowedHosts = [], t
         send(res, 200, core.disconnect(auth, await jsonBody(req))); return;
       }
       if (path === '/v1/me/token' && method === 'POST') {
-        empty(await jsonBody(req)); send(res, 200, core.rotateToken(auth)); return;
+        await jsonBody(req); core.verifyMember(auth); throw error(409, 'credential_upgrade_required');
+      }
+      if (path === '/v1/me/token/replace' && method === 'POST') {
+        send(res, 200, core.replaceCredential(auth, await jsonBody(req))); return;
       }
       if (path === '/v1/team/founder' && method === 'PUT') {
         send(res, 200, core.transferFounder(auth, await jsonBody(req))); return;
