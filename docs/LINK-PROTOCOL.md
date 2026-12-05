@@ -24,15 +24,16 @@ Any shared gameplay data is also sender-reported, not authoritative anticheat ev
 
 | Method / route | Credential | Input / output |
 | --- | --- | --- |
-| GET /health | none | ok and protocol only |
-| POST /v1/teams | bootstrap | teamName, displayName -> teamId, memberId, token |
-| POST /v1/join | invitation | displayName -> teamId, memberId, token |
-| GET /v1/session | member | epoch, team, self, nextSequence, liveTtlMs, own sharing |
+| GET /health | none | ok, protocol, authority {storeId, generation, state}, capabilities; 503 when authority is unhealthy |
+| POST /v1/teams | bootstrap | **disabled (RH-02)**: 409 credential_upgrade_required for a valid bootstrap credential, 401 otherwise |
+| POST /v1/join | invitation | **disabled (RH-02)**: 409 credential_upgrade_required for a valid invitation, 401 otherwise |
+| GET /v1/session | member | epoch, team, self, nextSequence, liveTtlMs, own sharing, authority {storeId, generation, revision}, capabilities |
 | POST /v1/invites | member | empty object -> invite id, token, expiry |
 | DELETE /v1/invites/:id | member | revoke own invite; founders/co-founders may revoke team invites |
 | PUT /v1/members/:id/role | member | role; relay checks actor and target |
 | DELETE /v1/members/:id | member | remove; token, live state, pings and issued invites invalidated |
-| POST /v1/me/token | member | empty object -> replacement token; old token immediately invalid |
+| POST /v1/me/token | member | **disabled (RH-02)**: 409 credential_upgrade_required for a valid member credential, 401 otherwise |
+| POST /v1/me/token/replace | member (current credential A) | replacementToken (client-generated credential B) -> `{ "ok": true }` after the replacement is committed; A is invalid from then on |
 | PUT /v1/team/founder | Founder | memberId, confirmation=TRANSFER_FOUNDER -> leadership swap |
 | PUT /v1/me/status | member | status schema below |
 | POST /v1/me/disconnect | member | epoch, sequence; clears live state and own pings |
@@ -122,10 +123,48 @@ Errors are stable codes with no echoed tokens/request bodies.
 400 invalid fields/numbers/context; 401 invalid credential; 403 forbidden role/origin;
 404 target not in own team or unknown route; 409 state/sequence/capacity conflict;
 413 oversized JSON; 415 wrong content type; 421 invalid Host; 429 rate cap;
-503 membership persistence failure (mutation rolled back).
+503 storage_unavailable: membership persistence failed and the mutation was rolled back (NOT_COMMITTED);
+503 commit_uncertain: committed authority cannot be established (see Authority below); all authenticated routes are suspended.
 HTTP failure closes the request connection; clients should back off, not retry tight loops.
 
 Current limits: 32 teams, 10 members/team, 10 live invites/team, 10-minute invites,
 64 connections, 8 KiB headers, 5-second request/header timeout, 600 requests/minute/peer IP,
 360 requests/minute/token hash, 2,048 rate buckets. Behind Caddy, the IP limit uses a
 strictly validated first X-Forwarded-For address only because the Node socket is loopback-only.
+
+## Credential replacement (credential-replace-v1)
+`POST /v1/me/token/replace` with `{ "replacementToken": "gl1_<43 chars>" }` and the current member bearer credential.
+The relay validates, before changing anything: exact fields; the canonical `gl1_` format whose 43 characters
+decode to exactly 32 bytes in canonical base64url spelling; a minimal entropy sanity check (at least 16 distinct
+byte values); and hash collision (the replacement hash must not equal any member's active hash, including the
+caller's own). Errors: 400 invalid_replacement / invalid_fields, 401 unauthorized, 409 credential_collision.
+It never persists or returns the plaintext replacement. A member has exactly one active credential: the
+replacement hash replaces the previous hash in one committed membership transaction. HTTP 200 `ok: true`
+is sent only after committed authority is established (COMMITTED). If the response is lost, the replacement
+is nevertheless committed; a client reconciles by calling `GET /v1/session` with credential B (200 with `self.id`
+and `team.id`) while credential A answers 401. Nothing is retried automatically by the relay and no gameplay
+connection or sharing is created.
+
+## Legacy mutations (staged disablement)
+Until the recoverable provisioning endpoints exist (RH-07), `POST /v1/me/token`, `POST /v1/join` and
+`POST /v1/teams` perform no mutation. After the usual transport checks (JSON content type, 16 KiB, valid JSON),
+the bearer credential is authenticated without invoking any mutating operation: valid authority gives
+409 `credential_upgrade_required`, anything else 401 `unauthorized`. Invitations are not consumed, no team or
+member is created and no credential is changed. Ordinary authenticated Link functionality is unchanged.
+**This relay build must not be deployed independently of the packages that restore provisioning.**
+
+## Capabilities and authority advertisement
+Protocol stays 1; all additions are additive. `capabilities` appears in `GET /health` and `GET /v1/session`.
+Operational today: `credential-replace-v1`. Reserved but **not** advertised and with no endpoints:
+`recoverable-join-v1`, `recoverable-founder-v1` (they become operational only when RH-07 implements and verifies them).
+`authority.storeId` (persistent store identity) and `authority.generation` appear on both routes;
+`authority.revision` (canonical decimal string, advances by one per committed membership transaction) only on the
+authenticated session. `/health` also carries `authority.state` (`HEALTHY` | `UNHEALTHY`); an unhealthy relay answers
+503 `{ ok: false, error: "commit_uncertain" }`.
+
+## Authority (commit_uncertain)
+Persistence outcomes are COMMITTED, NOT_COMMITTED and COMMIT_UNCERTAIN. NOT_COMMITTED rolls the request back
+(503 storage_unavailable). COMMIT_UNCERTAIN means a durable transaction intent exists but the final state could not
+be confirmed: the relay never restores the old in-memory authority, drops credentials, sessions, publications and
+pings from memory, answers 503 commit_uncertain on every authenticated route and reports unhealthy. Restarting
+the service performs recovery (forward completion) before authenticated service opens.

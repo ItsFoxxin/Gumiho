@@ -23,16 +23,12 @@ async function service(t, serverOptions = {}) {
 const scope = { serverKey: '1'.repeat(64), dimension: 'minecraft:overworld' };
 
 test('two authenticated HTTP clients exchange only consented fields, pings and revocation updates', async t => {
-  const { call, bootstrap } = await service(t);
-  const created = await call('/v1/teams', { method: 'POST', token: bootstrap,
-    body: { teamName: 'Foxes', displayName: 'Alice' } });
-  assert.equal(created.status, 201);
-  const alice = created.body;
+  const { call, core, bootstrap } = await service(t);
+  // Legacy provisioning endpoints are disabled until RH-07; fixtures provision through the core.
+  const alice = core.createTeam(bootstrap, { teamName: 'Foxes', displayName: 'Alice' });
   const invitation = await call('/v1/invites', { method: 'POST', token: alice.token, body: {} });
   assert.equal(invitation.status, 201);
-  const joined = await call('/v1/join', { method: 'POST', token: invitation.body.token, body: { displayName: 'Bob' } });
-  assert.equal(joined.status, 201);
-  const bob = joined.body;
+  const bob = core.join(invitation.body.token, { displayName: 'Bob' });
   const session = await call('/v1/session', { token: alice.token });
   const epoch = session.body.epoch;
   const publish = (token, sequence, extra = {}) => call('/v1/me/status', { method: 'PUT', token,
@@ -71,28 +67,31 @@ test('HTTP rejects missing authentication, browser origins, query secrets, wrong
   assert.equal((await call('/v1/teams', { ...request, raw: 'not-json' })).status, 400);
   assert.equal((await call('/v1/teams', { ...request, raw: '{}', headers: { 'Content-Type': 'text/plain' } })).status, 415);
   assert.equal((await call('/v1/teams', { ...request, raw: 'x'.repeat(MAX_BODY + 1) })).status, 413);
-  assert.equal((await call('/v1/teams', { ...request, body: { teamName: 'Fox', displayName: 'Alice', role: 'FOUNDER' } })).status, 400);
+  const refused = await call('/v1/teams', { ...request, body: { teamName: 'Fox', displayName: 'Alice', role: 'FOUNDER' } });
+  assert.equal(refused.status, 409); assert.equal(refused.body.error, 'credential_upgrade_required');
 });
 
 test('HTTP role/ping inputs cannot be used to access another team', async t => {
-  const { call, bootstrap } = await service(t);
-  const create = name => call('/v1/teams', { method: 'POST', token: bootstrap, body: { teamName: name, displayName: name } });
-  const a = (await create('A')).body, b = (await create('B')).body;
+  const { call, core, bootstrap } = await service(t);
+  const create = name => core.createTeam(bootstrap, { teamName: name, displayName: name });
+  const a = create('A'), b = create('B');
   assert.equal((await call('/v1/members/' + b.memberId + '/role', { method: 'PUT', token: a.token, body: { role: 'MEMBER' } })).status, 404);
   assert.equal((await call('/v1/snapshot', { token: a.token })).body.members.length, 1);
+  // Legacy rotation is rejected before any credential change.
   const rotate = await call('/v1/me/token', { method: 'POST', token: a.token, body: {} });
-  assert.equal(rotate.status, 200);
+  assert.equal(rotate.status, 409); assert.equal(rotate.body.error, 'credential_upgrade_required');
+  assert.equal((await call('/v1/session', { token: a.token })).status, 200);
+  const next = credential();
+  assert.equal((await call('/v1/me/token/replace', { method: 'POST', token: a.token, body: { replacementToken: next } })).status, 200);
   assert.equal((await call('/v1/session', { token: a.token })).status, 401);
-  assert.equal((await call('/v1/session', { token: rotate.body.token })).status, 200);
+  assert.equal((await call('/v1/session', { token: next })).status, 200);
 });
 
 test('HTTP Founder transfer requires Founder, exact confirmation and eligible target', async t => {
-  const { call, bootstrap } = await service(t);
-  const owner = (await call('/v1/teams', { method: 'POST', token: bootstrap,
-    body: { teamName: 'Fox', displayName: 'Owner' } })).body;
+  const { call, core, bootstrap } = await service(t);
+  const owner = core.createTeam(bootstrap, { teamName: 'Fox', displayName: 'Owner' });
   const invitation = (await call('/v1/invites', { method: 'POST', token: owner.token, body: {} })).body;
-  const member = (await call('/v1/join', { method: 'POST', token: invitation.token,
-    body: { displayName: 'Member' } })).body;
+  const member = core.join(invitation.token, { displayName: 'Member' });
   assert.equal((await call('/v1/team/founder', { method: 'PUT', token: member.token,
     body: { memberId: owner.memberId, confirmation: 'TRANSFER_FOUNDER' } })).status, 403);
   assert.equal((await call('/v1/team/founder', { method: 'PUT', token: owner.token,

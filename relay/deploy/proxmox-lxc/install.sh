@@ -14,6 +14,11 @@ if [ "$NODE_MAJOR" -lt 24 ]; then
   exit 1
 fi
 
+if ! command -v flock >/dev/null 2>&1 || { [ ! -x /usr/bin/flock ] && [ ! -x /bin/flock ]; }; then
+  echo "util-linux flock is required for exclusive membership storage ownership." >&2
+  exit 1
+fi
+
 if ! id gumiho-link >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/gumiho-link --shell /usr/sbin/nologin gumiho-link
 fi
@@ -52,6 +57,10 @@ if [ ! -e /var/lib/gumiho-link/private-bootstrap.json ]; then
     --init /var/lib/gumiho-link/private-bootstrap.json
 else
   echo "Preserved existing private bootstrap credential."
+fi
+if [ ! -e /var/lib/gumiho-link/private-membership.json ] && [ ! -e /var/lib/gumiho-link/.gumiho-membership.identity.json ]; then
+  runuser -u gumiho-link -- /usr/bin/node /opt/gumiho-link/relay/src/main.mjs \
+    --init-membership /var/lib/gumiho-link/private-bootstrap.json /var/lib/gumiho-link/private-membership.json
 fi
 chmod 0600 /var/lib/gumiho-link/private-*.json 2>/dev/null || true
 chown gumiho-link:gumiho-link /var/lib/gumiho-link/private-*.json 2>/dev/null || true
