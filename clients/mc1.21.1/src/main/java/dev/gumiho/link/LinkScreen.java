@@ -3,6 +3,7 @@ package dev.gumiho.link;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.*;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.network.chat.*;
 import net.minecraft.util.FormattedCharSequence;
 import java.util.*;
@@ -30,8 +31,9 @@ public final class LinkScreen extends Screen {
         if(width<320 || height<240) {
             button(width/2-50,height-28,100,"Done | 완료","",this::onClose); return;
         }
-        String[] tabs={"Connect | 연결","Share | 공유","Ping | 핑","Team | 팀"};
-        for(int i=0;i<4;i++) { int tab=i; button(x+i*(w/4),top()+26,w/4-3,tabs[i],"",() -> { page=tab; rebuildWidgets(); }); }
+        int held=LinkMod.CLIENT.unresolvedReceipts().size();
+        String[] tabs={"Connect 연결","Share 공유","Ping 핑","Team 팀",held==0?"Keys 키":"Keys! "+held};
+        for(int i=0;i<5;i++) { int tab=i; button(x+i*(w/5),top()+26,w/5-3,tabs[i],i==4?"Received member keys that are not saved as your active key.":"",() -> { page=tab; rebuildWidgets(); }); }
         if(page==0) {
             field(x,y,w,"Relay URL | 릴레이 주소",endpoint,v -> endpoint=v,false);
             field(x,y+24,w,"Member / invite / owner token | 인증 키",credential,v -> credential=v,true);
@@ -69,6 +71,19 @@ public final class LinkScreen extends Screen {
                 }
             });
             button(x,y+116,w,"Clear my pings | 내 핑 삭제","Removes your active pings after the next successful request.",() -> note=LinkMod.CLIENT.clearPings(watch(null)).admitted()?"Clear queued":"Not connected");
+        } else if(page==4) {
+            var rows=LinkMod.CLIENT.unresolvedReceipts();
+            button(x,y,half,"< Previous | 이전","Select a received key.",() -> { receiptIndex=Math.max(0,receiptIndex-1); selectedReceipt=-1; rebuildWidgets(); });
+            button(x+half+4,y,half,"Next | 다음 >","Select a received key.",() -> { receiptIndex++; selectedReceipt=-1; rebuildWidgets(); });
+            LinkClient.Unresolved u=selectedUnresolved(rows);
+            if(u!=null) {
+                long id=u.receipt().actionId();
+                button(x,y+70,half,"Retry local save | 다시 저장","Saves this same key again. Does not contact the relay and never repeats the rotation or join. Newer credential choices still win.",
+                        () -> { note=LinkMod.CLIENT.retryHandoff(id)?"Retrying local save only; the relay is not contacted":"That key is no longer held"; rebuildWidgets(); });
+                button(x+half+4,y+70,half,"Copy key... | 키 복사","Asks first. Copying puts the key outside Gumiho's private storage.",() -> confirmCopy(id));
+                button(x,y+94,w,"Discard key... | 키 폐기","Asks first. Discarding can lock you out of your team.",() -> confirmDiscard(id));
+            }
+            receiptFingerprint=receiptFingerprint(rows);
         } else {
             button(x,y,half,"< Previous | 이전","Browse every team member even on small screens.",() -> { memberIndex=Math.max(0,memberIndex-1); });
             button(x+half+4,y,half,"Next | 다음 >","",() -> memberIndex++);
@@ -150,14 +165,53 @@ public final class LinkScreen extends Screen {
             if(minecraft!=null && minecraft.screen==this) rebuildWidgets();
         });
     }
-    /** The key was received but is not the active saved key; it is held in memory and copied to the clipboard. */
+    /** A received key that is not the active saved key stays in memory only; it is never copied automatically. */
     static String unsaved(LinkClient.Handoff handoff) {
         return switch(handoff==null?LinkClient.Handoff.PENDING:handoff) {
-            case SAVE_FAILED -> "NOT SAVED: member key copied to clipboard; store it privately";
-            case UNCERTAIN -> "SAVE UNCERTAIN: member key copied to clipboard; verify the private file";
-            case CONFLICT -> "Member key kept but NOT activated (settings changed meanwhile); copied to clipboard";
+            case SAVE_FAILED -> "NOT SAVED: key kept in memory only. Open the Keys tab before closing the game";
+            case UNCERTAIN -> "SAVE UNCERTAIN: the private file may or may not hold the key. See the Keys tab";
+            case CONFLICT -> "Key kept but NOT activated (your credentials changed meanwhile). See the Keys tab";
             default -> "Member key received; saving pending";
         };
+    }
+    // --- Keys tab: minimal, deliberate recovery of unresolved receipts (ledger is in memory only) ---
+    private int receiptIndex; private long selectedReceipt=-1; private String receiptFingerprint="";
+    private LinkClient.Unresolved selectedUnresolved(List<LinkClient.Unresolved> rows) {
+        if(rows.isEmpty()) return null;
+        if(selectedReceipt>=0) for(int i=0;i<rows.size();i++) if(rows.get(i).receipt().actionId()==selectedReceipt) { receiptIndex=i; return rows.get(i); }
+        receiptIndex=Math.max(0,Math.min(receiptIndex,rows.size()-1));
+        selectedReceipt=rows.get(receiptIndex).receipt().actionId(); return rows.get(receiptIndex);
+    }
+    private static String receiptFingerprint(List<LinkClient.Unresolved> rows) {
+        StringBuilder b=new StringBuilder(); for(var u:rows) b.append(u.receipt().actionId()).append(':').append(u.state()).append('|'); return b.toString();
+    }
+    static String describe(LinkClient.Handoff state) {
+        return switch(state) {
+            case PENDING -> "Waiting to be saved";
+            case SAVE_FAILED -> "Save FAILED: not written to disk";
+            case UNCERTAIN -> "Save UNCERTAIN: the file may or may not contain it";
+            case CONFLICT -> "NOT ACTIVATED: your credentials changed after this was requested";
+            case SAVED -> "Saved";
+        };
+    }
+    private void confirmCopy(long id) {
+        minecraft.setScreen(new ConfirmScreen(yes -> { minecraft.setScreen(this); if(yes) {
+            for(var u:LinkMod.CLIENT.unresolvedReceipts()) if(u.receipt().actionId()==id) {
+                minecraft.keyboardHandler.setClipboard(u.receipt().token());
+                note="Key copied. It is now outside Gumiho's private storage; clear your clipboard. Nothing was activated or connected."; }
+        }},Component.literal("Copy this member key to the clipboard?"),
+                Component.literal("Anyone who obtains it can act as you on the relay. It is not activated, connected or shared by copying. Only continue if you will store it privately.")));
+    }
+    private void confirmDiscard(long id) {
+        minecraft.setScreen(new ConfirmScreen(yes -> { minecraft.setScreen(this); if(yes) {
+            note=LinkMod.CLIENT.release(id)?"Key discarded from memory. It cannot be recovered here.":"That key is no longer held";
+            selectedReceipt=-1;
+        }},Component.literal("Discard this received key?"),
+                Component.literal("It exists nowhere else. If your saved key was replaced on the relay, you may be locked out until an operator recovers your member.")));
+    }
+    @Override public void tick() {
+        super.tick();
+        if(page==4 && minecraft!=null && minecraft.screen==this && !receiptFingerprint(LinkMod.CLIENT.unresolvedReceipts()).equals(receiptFingerprint)) rebuildWidgets();
     }
     @Override public void removed() { presentation.revoke(); super.removed(); }
     @Override public void render(GuiGraphics g,int mx,int my,float partial) {
@@ -188,6 +242,15 @@ public final class LinkScreen extends Screen {
                     line(g,m.online()?"Online | 접속 중":"Offline | 오프라인",y+16,LinkMod.ORANGE);
                     line(g,m.location()==null?"Location private / unavailable":"XYZ "+LinkMod.point(m.location()),y+32,LinkMod.CREAM);
                     line(g,m.stats()==null?"Stats private / unavailable":String.format(Locale.ROOT,"HP %.0f/%.0f · Food %d · Armor %s",m.stats().health(),m.stats().maxHealth(),m.stats().hunger(),m.stats().armorPercent()==null?"--":Math.round(m.stats().armorPercent())+"%"),y+48,LinkMod.CREAM);
+                }
+            }
+            if(page==4) {
+                var rows=LinkMod.CLIENT.unresolvedReceipts(); LinkClient.Unresolved u=selectedUnresolved(rows); int y=top()+82;
+                if(u==null) line(g,"No unresolved received keys | 보관 중인 키 없음",y,LinkMod.CREAM);
+                else {
+                    line(g,(receiptIndex+1)+"/"+rows.size()+" · "+u.receipt().type()+" · request #"+u.receipt().actionId(),y,LinkMod.CREAM);
+                    line(g,describe(u.state()),y+14,LinkMod.ORANGE);
+                    line(g,"Held in memory only; nothing is copied, connected or shared automatically",y+28,LinkMod.CREAM);
                 }
             }
             String message=note.isEmpty()?LinkMod.CLIENT.status():note;

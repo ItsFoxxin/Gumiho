@@ -20,7 +20,9 @@ final class LinkCredentialTest {
         public void publish(LinkSettings saved) { active=saved; }
         public long credentialRevision() { return revision.get(); }
         public void advanceCredentialRevision() { revision.incrementAndGet(); }
-        public void unresolved(LinkClient.Receipt r,LinkClient.Handoff o) { unresolved.add(o.name()); }
+        public void unresolved(long actionId,LinkAction.Type type,LinkClient.Handoff o) { unresolved.add(o.name()); log.add("unresolved "+actionId+" "+type+" "+o); }
+        /** Everything the owner was ever told, for confidentiality assertions. */
+        final List<String> log=Collections.synchronizedList(new ArrayList<>());
     }
     /** Relay + connected rig + owner + handoff sink with an injectable writer. */
     static final class Harness implements AutoCloseable {
@@ -45,6 +47,7 @@ final class LinkCredentialTest {
         savedPersists(); saveFailureIsNotHandoff(); uncertainSave(); newerOwnerRevision(); lateProvisioning(); multipleReceipts();
         failedSinkRecovers(); capacityPressure(); executorRejection(); screenGoneBeforeDelivery(); revisionAndContextChanges();
         disconnectDuringCompletion(); noImplicitConnectOrSharing(); contextChangeDuringDeferredDelivery();
+        confidentiality(); independentOwnership(); localRecovery(); recoveryNeverOverwrites(); recoveryNeverConnects(); noAutomaticExportInSources();
     }
 
     // 1: successful save, real file, unrelated settings preserved
@@ -76,6 +79,7 @@ final class LinkCredentialTest {
             check(u.size()==1 && u.get(0).state()==LinkClient.Handoff.SAVE_FAILED && u.get(0).receipt().token().equals(NEW_KEY),"failed receipt preserved");
             check(h.owner.unresolved.equals(List.of("SAVE_FAILED")),"owner told once");
             check(!u.get(0).receipt().toString().contains(NEW_KEY) && !a.result().toString().contains(NEW_KEY),"no plaintext in diagnostics");
+            check(h.owner.log.stream().noneMatch(l -> l.contains(NEW_KEY)),"owner is never handed the key by the failure path");
         }
         // real file system failure: the parent of the settings file is a regular file
         Path dir=Files.createTempDirectory("gumiho-link-handoff-"); Path blocker=dir.resolve("blocker"); Files.writeString(blocker,"x");
@@ -156,10 +160,10 @@ final class LinkCredentialTest {
             Obs obs=new Obs(); LinkAction a=h.rig.client.rotateToken(obs); drain(a);
             check(obs.only().handoff()==LinkClient.Handoff.UNCERTAIN && h.rig.client.unresolvedReceipts().size()==1,"sink exception keeps the receipt UNCERTAIN");
             broken.set(false);
-            check(h.rig.client.retryHandoff(a.id,a),"owner can retry");
+            check(h.rig.client.retryHandoff(a.id),"owner can retry");
             await(() -> h.rig.client.unresolvedReceipts().isEmpty(),"retry released ownership after SAVED");
             check(a.result().handoff()==LinkClient.Handoff.SAVED,"result reflects the final handoff");
-            check(!h.rig.client.retryHandoff(a.id,a),"nothing left to retry");
+            check(!h.rig.client.retryHandoff(a.id),"nothing left to retry");
         }
     }
 
@@ -202,7 +206,7 @@ final class LinkCredentialTest {
     private static void executorRejection() throws Exception {
         try(Harness h=new Harness(false)) {
             AtomicInteger sinkCalls=new AtomicInteger(); AtomicReference<String> sinkThread=new AtomicReference<>();
-            h.rig.client.setCredentialSink(r -> { sinkCalls.incrementAndGet(); sinkThread.set(Thread.currentThread().getName()); return LinkClient.Handoff.SAVED; });
+            h.rig.client.setCredentialSink(r -> { sinkThread.set(Thread.currentThread().getName()); sinkCalls.incrementAndGet(); return LinkClient.Handoff.SAVED; });
             h.rig.client.setCallbackExecutor(task -> { throw new RejectedExecutionException("client thread gone"); });
             Obs obs=new Obs(); LinkAction a=h.rig.client.provision(h.relay.url().toString(),token("gli_",'1'),"N","",obs);
             await(a::terminal,"relay answered");
@@ -282,5 +286,102 @@ final class LinkCredentialTest {
             for(Runnable r:new ArrayList<>(deferred)) r.run();
             check(obs.only().handoff()==LinkClient.Handoff.SAVED && h.owner.active.memberToken.equals(NEW_KEY),"context change did not affect credential delivery");
         }
+    }
+
+    /** Text an outsider (logs, status line, notifications, owner callbacks) could have seen. */
+    private static void assertNoDisclosure(Harness h,LinkAction a,Obs obs,String secret,String why) {
+        List<String> seen=new ArrayList<>(h.owner.log);
+        seen.add(h.rig.client.status()); seen.add(h.rig.client.actionStatus()); seen.add(a.toString());
+        if(a.result()!=null) { seen.add(a.result().toString()); seen.add(a.result().message()); }
+        for(var r:obs.results) { seen.add(r.toString()); seen.add(r.message()); check(r.answer()==null,why+": observer never receives the key"); }
+        for(var u:h.rig.client.unresolvedReceipts()) seen.add(u.receipt().toString()+u.state());
+        check(seen.stream().noneMatch(t -> t!=null && t.contains(secret)),why+": key appears in no outward channel");
+    }
+
+    // N01: failed, uncertain and conflicting receipts are never published anywhere automatically
+    private static void confidentiality() throws Exception {
+        for(String mode:List.of("FAILED","UNCERTAIN","CONFLICT","SCREEN_GONE")) try(Harness h=new Harness(true)) {
+            h.relay.routes.put("POST /v1/me/token",Relay.delay(250,"{\"token\":\""+NEW_KEY+"\"}"));
+            h.writer=p -> mode.equals("UNCERTAIN") ? LinkCredentialHandoff.Save.UNCERTAIN : mode.equals("FAILED") || mode.equals("SCREEN_GONE") ? LinkCredentialHandoff.Save.FAILED : LinkCredentialHandoff.Save.SAVED;
+            Obs obs=new Obs(); LinkAction a=h.rig.client.rotateToken(obs);
+            if(mode.equals("SCREEN_GONE")) a.observe(obs).detach();
+            if(mode.equals("CONFLICT")) { await(() -> h.relay.hits("POST /v1/me/token")>0,"transmitted"); h.owner.revision.incrementAndGet(); }
+            drain(a);
+            check(a.result().handoff()!=LinkClient.Handoff.SAVED,mode+": not saved");
+            check(h.rig.client.unresolvedReceipts().size()==1 && h.rig.client.unresolvedReceipts().get(0).receipt().token().equals(NEW_KEY),mode+": ledger keeps the key");
+            if(mode.equals("CONFLICT")) check(h.owner.active.memberToken.equals(MEMBER_KEY),"conflicting key never activated");
+            assertNoDisclosure(h,a,obs,NEW_KEY,mode);
+        }
+    }
+
+    // two unresolved receipts are owned independently
+    private static void independentOwnership() throws Exception {
+        try(Harness h=new Harness(false)) {
+            h.writer=p -> LinkCredentialHandoff.Save.FAILED;
+            int[] n={0}; rotating(h.relay,"POST /v1/join",n);
+            LinkAction p1=h.rig.client.provision(h.relay.url().toString(),token("gli_",'1'),"A","",null); drain(p1);
+            LinkAction p2=h.rig.client.provision(h.relay.url().toString(),token("gli_",'2'),"B","",null); drain(p2);
+            check(h.rig.client.release(p1.id) && h.rig.client.unresolvedReceipts().size()==1 && h.rig.client.unresolvedReceipts().get(0).receipt().actionId()==p2.id,"releasing one leaves the other owned");
+            h.writer=p -> LinkCredentialHandoff.Save.SAVED;
+            check(h.rig.client.retryHandoff(p2.id) && !h.rig.client.retryHandoff(p1.id),"recovery acts only on the selected receipt");
+            await(() -> h.rig.client.unresolvedReceipts().isEmpty(),"selected receipt saved");
+            check(h.owner.active.memberToken.equals(key('d')),"only the selected key was activated");
+        }
+    }
+
+    // explicit local recovery: bound to the original receipt, never retransmits
+    private static void localRecovery() throws Exception {
+        try(Harness h=new Harness(false)) {
+            h.writer=p -> LinkCredentialHandoff.Save.UNCERTAIN;
+            LinkAction a=h.rig.client.provision(h.relay.url().toString(),token("gli_",'1'),"A","",null); drain(a);
+            int posts=h.relay.hits("POST /v1/join"); int writesBefore=h.writes.get();
+            check(h.rig.client.unresolvedReceipts().get(0).state()==LinkClient.Handoff.UNCERTAIN,"starts UNCERTAIN");
+            h.writer=p -> { h.writes.incrementAndGet(); return LinkCredentialHandoff.Save.SAVED; };
+            check(h.rig.client.retryHandoff(a.id),"explicit retry");
+            await(() -> h.rig.client.unresolvedReceipts().isEmpty(),"retry saved the original receipt");
+            check(h.relay.hits("POST /v1/join")==posts && h.relay.hits("GET /v1/session")==0,"recovery sent nothing to the relay");
+            check(h.owner.active.memberToken.equals(NEW_KEY) && h.writes.get()==writesBefore+1,"one local write of the original key");
+        }
+    }
+
+    // recovery cannot silently overwrite a newer credential selection
+    private static void recoveryNeverOverwrites() throws Exception {
+        try(Harness h=new Harness(false)) {
+            h.writer=p -> LinkCredentialHandoff.Save.FAILED;
+            LinkAction a=h.rig.client.provision(h.relay.url().toString(),token("gli_",'1'),"A","",null); drain(a);
+            LinkSettings newer=h.owner.active.copy(); newer.memberToken=key('y'); h.owner.active=newer; h.owner.revision.incrementAndGet();
+            int writes=h.writes.get(); h.writer=p -> { h.writes.incrementAndGet(); return LinkCredentialHandoff.Save.SAVED; };
+            check(h.rig.client.retryHandoff(a.id),"retry accepted");
+            await(() -> h.rig.client.unresolvedReceipts().get(0).state()==LinkClient.Handoff.CONFLICT,"recovery re-checks ownership");
+            check(h.owner.active==newer && h.writes.get()==writes,"newer selection untouched, nothing written");
+        }
+    }
+
+    // recovery never connects or enables sharing
+    private static void recoveryNeverConnects() throws Exception {
+        try(Harness h=new Harness(false)) {
+            h.writer=p -> LinkCredentialHandoff.Save.FAILED;
+            h.owner.active.sharing=new Sharing(List.of("MEMBER"),List.of("MEMBER"));
+            LinkAction a=h.rig.client.provision(h.relay.url().toString(),token("glb_",'o'),"Me","Team",null); drain(a);
+            h.writer=p -> LinkCredentialHandoff.Save.SAVED;
+            h.rig.client.retryHandoff(a.id); await(() -> h.rig.client.unresolvedReceipts().isEmpty(),"saved by recovery");
+            Thread.sleep(1300);
+            check(!h.rig.client.requested() && h.relay.hits("GET /v1/session")==0 && h.relay.hits("PUT /v1/me/status")==0,"recovery never connects");
+            check(h.owner.active.sharing.equals(Sharing.none()),"activating a provisioned key leaves sharing OFF");
+        }
+    }
+
+    // guard: no automatic clipboard export of credentials from the handoff, client or LinkMod
+    private static void noAutomaticExportInSources() throws Exception {
+        Path dir=Paths.get("src","main","java","dev","gumiho","link");
+        if(!Files.isDirectory(dir)) { System.out.println("source guard skipped: run from the client project directory"); return; }
+        for(String f:List.of("LinkMod.java","LinkCredentialHandoff.java","LinkClient.java","LinkAction.java","LinkError.java","LinkMemberScreen.java")) {
+            String text=Files.readString(dir.resolve(f));
+            check(!text.contains("setClipboard"),f+" never writes to the clipboard");
+        }
+        String screen=Files.readString(dir.resolve("LinkScreen.java"));
+        int copies=screen.split("setClipboard",-1).length-1;
+        check(copies==2,"LinkScreen has exactly two clipboard writes: the existing invite copy and the confirmed key copy");
+        check(screen.indexOf("confirmCopy")<screen.indexOf("setClipboard(u.receipt().token())") && screen.contains("new ConfirmScreen"),"key copy sits behind a confirmation");
     }
 }

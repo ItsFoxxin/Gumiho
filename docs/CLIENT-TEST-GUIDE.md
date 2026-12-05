@@ -160,6 +160,26 @@ a credential-bearing action reserves one of 4 slots before it is sent, so capaci
 and never evicts a receipt. `release(id)` is the owner's explicit decision to drop one; `retryHandoff` re-offers it. The ledger is
 not durable: closing the game before a receipt is saved loses it (RH-03). Observers never receive the key.
 
+**Confidentiality and recovery contract.** A received key is never copied, logged, shown in chat/status text or passed to any
+owner callback automatically, whatever the handoff outcome (failed, uncertain, conflicting, screen closed). It stays in the
+in-memory ledger. The Link screen's **Keys** tab lists unresolved receipts with their state (PENDING, SAVE_FAILED, UNCERTAIN,
+CONFLICT) and offers deliberate, per-receipt actions only: *Retry local save* (re-offers the same key to the settings owner;
+sends nothing to the relay and never repeats the rotation or join; the revision and ownership checks run again, so a newer
+credential choice still produces CONFLICT), *Copy key* (confirmation dialog warning that the bearer key leaves Gumiho's private
+storage; the copy neither activates, connects nor shares) and *Discard key* (confirmation dialog warning of possible lockout).
+A CONFLICT receipt is never activated by the client; owner-driven reconciliation is RH-03. The tab marker `Keys!` shows how many
+receipts are held. The only other clipboard write in Link is the pre-existing, explicit single-use invite copy.
+
+**Uncertain persistence.** UNCERTAIN means the write may or may not have reached disk, so the private file and the active
+(in-memory) settings can differ; the receipt is retained and the UI says "may or may not". Do not resend the remote request.
+Likewise a failed save of a change that only narrows sharing keeps the narrower sharing active in memory while the file may still
+hold the older, broader preference until the next successful save. Crash-safe reconciliation and durable privacy persistence are not
+implemented here (RH-03).
+
+**Shutdown.** `LinkMod` does not call `LinkClient.close()` on game exit; `close()` itself is implemented and tested (queued actions
+cancel, transmitted ones complete, queued notifications persist). Wiring it to a verified NeoForge shutdown event, and flushing
+unsaved receipts at that point, is an outstanding lifecycle integration that belongs with RH-03 and needs Coordinator review.
+
 **Settings handoff.** `LinkCredentialHandoff` builds a validated copy, persists it atomically and reads it back; only a verified save
 publishes the copy and advances the credential revision, and previous settings objects are never mutated. Unrelated settings are
 copied over. A provisioned key is activated only if the owner's credential revision is unchanged, with sharing reset to OFF; a rotated
@@ -182,7 +202,7 @@ the native build but their rendering, confirmation dialogs and `Screen.removed()
   and `state` (QUEUED, TRANSMITTED, TERMINAL). `Result` carries outcome, `LinkError.Kind`, status, bounded relay code, `transmitted`, `handoff`.
 - Observers: `observe(consumer)` (replaces) returning `Subscription.detach()`; `result()` for the stored outcome.
 - Credential ownership: `setCredentialSink(CredentialSink)` where `accept(Receipt)` returns a `Handoff`; `setSettingsRevisionSource(LongSupplier)`;
-  `unresolvedReceipts()`, `retryHandoff(id, action)`, `release(id)`. RH-03 should replace the file-backed sink with its durable
+  `unresolvedReceipts()`, `retryHandoff(id)` (local re-offer only), `release(id)`. RH-03 should replace the file-backed sink with its durable
   pending-credential service and keep `Receipt`/`Handoff` as the acknowledgement contract: acknowledge `SAVED` only after durable
   persistence. RH-07 should create receipts for invitation/founder provisioning through the same ledger so ownership stays single.
 - Errors: `LinkError.classify(Throwable, credentialBearing)` yields kind, status, code, `delivered`, `outcome()`, `preservesConnection()`.

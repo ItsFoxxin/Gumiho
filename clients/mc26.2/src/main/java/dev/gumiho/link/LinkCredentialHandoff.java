@@ -20,8 +20,11 @@ public final class LinkCredentialHandoff implements LinkClient.CredentialSink {
         /** Revision of the owner-selected credential (endpoint + member key); advanced on every owner or handoff change. */
         long credentialRevision();
         void advanceCredentialRevision();
-        /** Called for every receipt that was preserved but not activated (failed, uncertain or conflicting). */
-        void unresolved(LinkClient.Receipt receipt,LinkClient.Handoff outcome);
+        /**
+         * Called for every receipt that was preserved but not activated (failed, uncertain or conflicting). Deliberately carries
+         * no credential: the key stays in the client's ledger and is never pushed to any external channel automatically.
+         */
+        void unresolved(long actionId,LinkAction.Type type,LinkClient.Handoff outcome);
     }
     private final Owner owner; private final Writer writer;
     public LinkCredentialHandoff(Owner owner,Writer writer) { this.owner=Objects.requireNonNull(owner); this.writer=Objects.requireNonNull(writer); }
@@ -43,7 +46,7 @@ public final class LinkCredentialHandoff implements LinkClient.CredentialSink {
     }
     private LinkClient.Handoff conflict(LinkClient.Receipt receipt) { return failed(receipt,LinkClient.Handoff.CONFLICT); }
     private LinkClient.Handoff failed(LinkClient.Receipt receipt,LinkClient.Handoff outcome) {
-        try { owner.unresolved(receipt,outcome); } catch(RuntimeException ignored) { }
+        try { owner.unresolved(receipt.actionId(),receipt.type(),outcome); } catch(RuntimeException ignored) { }
         return outcome;
     }
 

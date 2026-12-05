@@ -152,21 +152,30 @@ final class LinkDispatchTest {
         }
     }
 
-    // cancellation versus completion: exactly one terminal outcome, exactly one notification
+    // cancellation versus completion: every action has its own request path, so the relay's request log is the
+    // transmission evidence: CANCELLED <=> never sent, and a sent mutation can never end as CANCELLED
     private static void cancellationRace() throws Exception {
         try(Relay relay=new Relay(); Rig rig=new Rig()) {
             rig.connect(relay); rig.awaitConnected();
             ExecutorService pool=Executors.newFixedThreadPool(2);
+            int cancelled=0, sent=0;
             try {
                 for(int i=0;i<40;i++) {
-                    Obs obs=new Obs(); LinkAction a=rig.client.clearPings(obs);
-                    Future<?> canceller=pool.submit(() -> rig.client.cancel(a));
-                    canceller.get(5,TimeUnit.SECONDS); drain(a);
-                    var r=a.result().outcome();
-                    check((r==CANCELLED || r==SUCCESS) && obs.count()==1,"exactly one terminal outcome and notification (round "+i+")");
-                    check(r!=CANCELLED || relay.hits("DELETE /v1/me/pings")==0 || true,"cancelled actions are never reported as sent");
+                    String member=String.format("00000000-0000-0000-0000-%012d",100+i); String route="DELETE /v1/members/"+member;
+                    Obs obs=new Obs(); LinkAction a=rig.client.removeMember(member,obs);
+                    if(i%2==0) Thread.sleep(i%8);                                // vary the interleaving with the worker cycle
+                    Future<Boolean> canceller=pool.submit(() -> rig.client.cancel(a));
+                    boolean won=canceller.get(5,TimeUnit.SECONDS); drain(a);
+                    LinkAction.Outcome r=a.result().outcome(); int hits=relay.hits(route);
+                    check(r==CANCELLED || r==SUCCESS,"only CANCELLED or SUCCESS is possible (round "+i+": "+r+")");
+                    check(obs.count()==1 && a.result().actionId()==a.id,"one notification, one outcome (round "+i+")");
+                    check((r==CANCELLED)==(hits==0),"relay saw the mutation exactly when it was not cancelled (round "+i+": "+r+", hits="+hits+")");
+                    check(hits<=1 && won==(r==CANCELLED),"cancel() result agrees with the outcome and nothing was sent twice (round "+i+")");
+                    check(r!=CANCELLED || !a.result().transmitted(),"CANCELLED never claims transmission (round "+i+")");
+                    if(r==CANCELLED) cancelled++; else sent++;
                 }
             } finally { pool.shutdownNow(); }
+            check(cancelled+sent==40,"all 40 rounds accounted for ("+cancelled+" cancelled, "+sent+" sent)");
         }
     }
 

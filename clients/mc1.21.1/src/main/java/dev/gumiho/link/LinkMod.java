@@ -48,11 +48,13 @@ public final class LinkMod {
         @Override public void publish(LinkSettings saved) { settings=saved; }
         @Override public long credentialRevision() { return CREDENTIAL_REVISION.get(); }
         @Override public void advanceCredentialRevision() { CREDENTIAL_REVISION.incrementAndGet(); }
-        /** A received key that was preserved but not activated: surface it to the player, never log it. */
-        @Override public void unresolved(LinkClient.Receipt receipt,LinkClient.Handoff outcome) {
-            Minecraft c=Minecraft.getInstance();
-            if(c!=null) c.keyboardHandler.setClipboard(receipt.token());
-            if(receipt.type()==LinkAction.Type.ROTATE_TOKEN && outcome!=LinkClient.Handoff.CONFLICT) CLIENT.disconnect();
+        /**
+         * A received key was preserved but not activated. It stays in the client's in-memory ledger and is NEVER copied or
+         * exported automatically; the player recovers it deliberately from the Keys tab. A rotated key that could not be saved
+         * ends the (now revoked) session so nothing keeps running on an unsaved credential.
+         */
+        @Override public void unresolved(long actionId,LinkAction.Type type,LinkClient.Handoff outcome) {
+            if(type==LinkAction.Type.ROTATE_TOKEN && outcome!=LinkClient.Handoff.CONFLICT) CLIENT.disconnect();
         }
     };
     /**

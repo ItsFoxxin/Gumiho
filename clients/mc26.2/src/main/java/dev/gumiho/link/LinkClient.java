@@ -46,6 +46,7 @@ public final class LinkClient implements AutoCloseable {
     private final ConcurrentLinkedDeque<Runnable> outbox=new ConcurrentLinkedDeque<>();
     private final Object ledgerLock=new Object();
     private final LinkedHashMap<Long,Unresolved> ledger=new LinkedHashMap<>();
+    private final Map<Long,LinkAction> receiptActions=new HashMap<>();
     private int reservations;
     private volatile java.util.function.LongSupplier settingsRevision=() -> 0L;
     private final java.util.concurrent.atomic.AtomicLong ids=new java.util.concurrent.atomic.AtomicLong();
@@ -83,10 +84,19 @@ public final class LinkClient implements AutoCloseable {
     /** In-memory ledger of received credentials that are not (yet) confirmed saved. Not a persistence mechanism (RH-03). */
     public List<Unresolved> unresolvedReceipts() { synchronized(ledgerLock) { return List.copyOf(ledger.values()); } }
     /** Owner decision: the receipt is no longer needed (e.g. the key was recorded elsewhere). The only way to drop an unsaved one. */
-    public boolean release(long actionId) { synchronized(ledgerLock) { return ledger.remove(actionId)!=null; } }
-    /** Owner recovery: hand an unresolved receipt to the sink again, on the callback executor. */
-    public boolean retryHandoff(long actionId,LinkAction action) {
-        synchronized(ledgerLock) { if(!ledger.containsKey(actionId)) return false; }
+    public boolean release(long actionId) { synchronized(ledgerLock) { receiptActions.remove(actionId); return ledger.remove(actionId)!=null; } }
+    /**
+     * Owner recovery, local only: offer the SAME received credential to the sink again on the callback executor. Never
+     * contacts the relay and never repeats the original rotation or provisioning request. The sink re-applies its revision
+     * and ownership checks, so a newer owner selection still yields CONFLICT.
+     */
+    public boolean retryHandoff(long actionId) {
+        LinkAction action;
+        synchronized(ledgerLock) {
+            Unresolved u=ledger.get(actionId); action=receiptActions.get(actionId);
+            if(u==null || action==null) return false;
+            ledger.put(actionId,new Unresolved(u.receipt(),Handoff.PENDING));
+        }
         action.rearmDelivery(); enqueueDelivery(action); flush(); return true;
     }
     public void connect(String endpoint,String token,Sharing sharing) {
@@ -167,7 +177,7 @@ public final class LinkClient implements AutoCloseable {
                 catch(RuntimeException unknown) { outcome=Handoff.UNCERTAIN; }
             } else a.rearmDelivery();
             synchronized(ledgerLock) {
-                if(outcome==Handoff.SAVED) ledger.remove(receipt.actionId());
+                if(outcome==Handoff.SAVED) { ledger.remove(receipt.actionId()); receiptActions.remove(receipt.actionId()); }
                 else { Handoff next=outcome; ledger.computeIfPresent(receipt.actionId(),(k,u) -> new Unresolved(u.receipt(),next)); }
             }
             a.recordHandoff(outcome);
@@ -304,7 +314,7 @@ public final class LinkClient implements AutoCloseable {
                     Receipt receipt=new Receipt(a.id,a.type,a.endpoint,value,a.previousToken,a.settingsRevision,a.connectionGeneration);
                     synchronized(ledgerLock) {
                         if(a.releaseReservation()) --reservations;
-                        ledger.put(a.id,new Unresolved(receipt,Handoff.PENDING));
+                        ledger.put(a.id,new Unresolved(receipt,Handoff.PENDING)); receiptActions.put(a.id,a);
                     }
                     if(a.type==LinkAction.Type.ROTATE_TOKEN) rebind(a.previousToken,value);
                 }
