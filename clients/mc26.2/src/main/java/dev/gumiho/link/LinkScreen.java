@@ -79,9 +79,10 @@ public final class LinkScreen extends Screen {
             if(u!=null) {
                 long id=u.receipt().actionId();
                 button(x,y+70,half,"Retry local save | 다시 저장","Saves this same key again. Does not contact the relay and never repeats the rotation or join. Newer credential choices still win.",
-                        () -> { note=LinkMod.CLIENT.retryHandoff(id)?"Retrying local save only; the relay is not contacted":"That key is no longer held"; rebuildWidgets(); });
+                        () -> { note=LinkMod.CLIENT.retryHandoff(id)?"Retrying local save only; the relay is not contacted":unavailable(id); rebuildWidgets(); });
                 button(x+half+4,y+70,half,"Copy key... | 키 복사","Asks first. Copying puts the key outside Gumiho's private storage.",() -> confirmCopy(id));
-                button(x,y+94,w,"Discard key... | 키 폐기","Asks first. Discarding can lock you out of your team.",() -> confirmDiscard(id));
+                button(x,y+94,w,"Discard key... | 키 폐기","Asks first. Unavailable while saving is pending or in progress. Losing this key may prevent access to your relay membership.",
+                        () -> { if(u.busy() || !settled(id)) note=unavailable(id); else confirmDiscard(id,u.state()); });
             }
             receiptFingerprint=receiptFingerprint(rows);
         } else {
@@ -183,7 +184,7 @@ public final class LinkScreen extends Screen {
         selectedReceipt=rows.get(receiptIndex).receipt().actionId(); return rows.get(receiptIndex);
     }
     private static String receiptFingerprint(List<LinkClient.Unresolved> rows) {
-        StringBuilder b=new StringBuilder(); for(var u:rows) b.append(u.receipt().actionId()).append(':').append(u.state()).append('|'); return b.toString();
+        StringBuilder b=new StringBuilder(); for(var u:rows) b.append(u.receipt().actionId()).append(':').append(u.state()).append(':').append(u.attempt()).append('|'); return b.toString();
     }
     static String describe(LinkClient.Handoff state) {
         return switch(state) {
@@ -194,6 +195,22 @@ public final class LinkScreen extends Screen {
             case SAVED -> "Saved";
         };
     }
+    static String describe(LinkClient.Unresolved u) {
+        return switch(u.attempt()) {
+            case QUEUED -> "Persistence pending: a save is queued";
+            case EXECUTING -> "Persistence in progress: a save is running";
+            case IDLE -> describe(u.state());
+        };
+    }
+    private static boolean settled(long id) {
+        for(var u:LinkMod.CLIENT.unresolvedReceipts()) if(u.receipt().actionId()==id) return !u.busy();
+        return false;
+    }
+    private static String unavailable(long id) {
+        for(var u:LinkMod.CLIENT.unresolvedReceipts()) if(u.receipt().actionId()==id)
+            return u.busy()?"Persistence pending or in progress; try again when it settles":"Not available right now";
+        return "That key is no longer held";
+    }
     private void confirmCopy(long id) {
         minecraft.gui.setScreen(new ConfirmScreen(yes -> { minecraft.gui.setScreen(this); if(yes) {
             for(var u:LinkMod.CLIENT.unresolvedReceipts()) if(u.receipt().actionId()==id) {
@@ -202,12 +219,14 @@ public final class LinkScreen extends Screen {
         }},Component.literal("Copy this member key to the clipboard?"),
                 Component.literal("Anyone who obtains it can act as you on the relay. It is not activated, connected or shared by copying. Only continue if you will store it privately.")));
     }
-    private void confirmDiscard(long id) {
+    private void confirmDiscard(long id,LinkClient.Handoff shown) {
         minecraft.gui.setScreen(new ConfirmScreen(yes -> { minecraft.gui.setScreen(this); if(yes) {
-            note=LinkMod.CLIENT.release(id)?"Key discarded from memory. It cannot be recovered here.":"That key is no longer held";
-            selectedReceipt=-1;
+            // Revalidated at acceptance: same request id, still settled, still in the state the owner was shown.
+            if(LinkMod.CLIENT.release(id,shown)) { note="Gumiho's in-memory copy was released. Nothing was revoked or undone on the relay."; selectedReceipt=-1; }
+            else note=settled(id)?"The key changed while you were deciding; nothing was discarded":unavailable(id);
+            rebuildWidgets();
         }},Component.literal("Discard this received key?"),
-                Component.literal("It exists nowhere else. If your saved key was replaced on the relay, you may be locked out until an operator recovers your member.")));
+                Component.literal("Discarding releases Gumiho's in-memory copy of this credential. Its persistence may be uncertain. Losing this credential may prevent access to your relay membership.")));
     }
     @Override public void tick() {
         super.tick();
@@ -249,7 +268,7 @@ public final class LinkScreen extends Screen {
                 if(u==null) line(g,"No unresolved received keys | 보관 중인 키 없음",y,LinkMod.CREAM);
                 else {
                     line(g,(receiptIndex+1)+"/"+rows.size()+" · "+u.receipt().type()+" · request #"+u.receipt().actionId(),y,LinkMod.CREAM);
-                    line(g,describe(u.state()),y+14,LinkMod.ORANGE);
+                    line(g,describe(u),y+14,LinkMod.ORANGE);
                     line(g,"Held in memory only; nothing is copied, connected or shared automatically",y+28,LinkMod.CREAM);
                 }
             }

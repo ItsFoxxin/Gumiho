@@ -104,7 +104,7 @@ public final class LinkLifecycleTest {
         classification(); localRejection(); queuedCancellation(); contextInvalidation(); detachKeepsResult(); duplicateSuppression();
         observerSafety(); transportOutcomes(); actionLocalRejection(); authenticationAndTransport(); lateResponses();
         shutdownOwnership(); provisioningConsent();
-        LinkCredentialTest.run(); LinkDispatchTest.run();
+        LinkCredentialTest.run(); LinkOwnershipTest.run(); LinkDispatchTest.run();
         return checks;
     }
 

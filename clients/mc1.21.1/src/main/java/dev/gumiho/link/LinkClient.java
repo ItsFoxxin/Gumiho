@@ -33,7 +33,22 @@ public final class LinkClient implements AutoCloseable {
                           long settingsRevision,long connectionGeneration) {
         @Override public String toString() { return "LinkReceipt[#"+actionId+" "+type+", credential redacted]"; }
     }
-    public record Unresolved(Receipt receipt,Handoff state) { }
+    /**
+     * Per-receipt delivery ownership. At most one attempt per receipt is outstanding: QUEUED (task created, sink not yet
+     * entered) or EXECUTING (sink running). Only IDLE receipts may be retried or released.
+     */
+    public enum Attempt { IDLE, QUEUED, EXECUTING }
+    public record Unresolved(Receipt receipt,Handoff state,Attempt attempt) {
+        public Unresolved(Receipt receipt,Handoff state) { this(receipt,state,Attempt.IDLE); }
+        /** True while a handoff is queued or executing; such a receipt can be neither retried nor discarded. */
+        public boolean busy() { return attempt!=Attempt.IDLE; }
+    }
+    /** Mutable ledger entry; every field is guarded by the ledger lock. */
+    private static final class Entry {
+        final Receipt receipt; Handoff state=Handoff.PENDING; Attempt attempt=Attempt.QUEUED; long token;
+        Entry(Receipt receipt,long token) { this.receipt=receipt; this.token=token; }
+        Unresolved view() { return new Unresolved(receipt,state,attempt); }
+    }
     /** Settings-side handoff of a received credential. Called only on the callback executor, never inline. */
     public interface CredentialSink { Handoff accept(Receipt receipt); }
     static final long QUEUE_TTL_NANOS=15_000_000_000L;
@@ -45,7 +60,8 @@ public final class LinkClient implements AutoCloseable {
     private final ArrayBlockingQueue<LinkAction> commands=new ArrayBlockingQueue<>(8);
     private final ConcurrentLinkedDeque<Runnable> outbox=new ConcurrentLinkedDeque<>();
     private final Object ledgerLock=new Object();
-    private final LinkedHashMap<Long,Unresolved> ledger=new LinkedHashMap<>();
+    private final LinkedHashMap<Long,Entry> ledger=new LinkedHashMap<>();
+    private long attemptSeq;
     private final Map<Long,LinkAction> receiptActions=new HashMap<>();
     private int reservations;
     private volatile java.util.function.LongSupplier settingsRevision=() -> 0L;
@@ -82,22 +98,35 @@ public final class LinkClient implements AutoCloseable {
     /** Retry queued notifications, e.g. after the executor rejected work. Safe to call from any thread holding no Link lock. */
     public void deliverPending() { flush(); }
     /** In-memory ledger of received credentials that are not (yet) confirmed saved. Not a persistence mechanism (RH-03). */
-    public List<Unresolved> unresolvedReceipts() { synchronized(ledgerLock) { return List.copyOf(ledger.values()); } }
-    /** Owner decision: the receipt is no longer needed (e.g. the key was recorded elsewhere). The only way to drop an unsaved one. */
-    public boolean release(long actionId) { synchronized(ledgerLock) { receiptActions.remove(actionId); return ledger.remove(actionId)!=null; } }
+    public List<Unresolved> unresolvedReceipts() { synchronized(ledgerLock) { List<Unresolved> out=new ArrayList<>(); for(Entry e:ledger.values()) out.add(e.view()); return List.copyOf(out); } }
+    /**
+     * Owner decision: the receipt is no longer needed. Refused (false) while a handoff attempt is queued or executing,
+     * because persistence may still complete; an executing filesystem operation is never cancelled. The only way to drop an
+     * unsaved receipt.
+     */
+    public boolean release(long actionId) { return release(actionId,null); }
+    /** As {@link #release(long)}, but only if the receipt is still in {@code expected} (null = any settled state). */
+    public boolean release(long actionId,Handoff expected) {
+        synchronized(ledgerLock) {
+            Entry e=ledger.get(actionId);
+            if(e==null || e.attempt!=Attempt.IDLE || (expected!=null && e.state!=expected)) return false;
+            ledger.remove(actionId); receiptActions.remove(actionId); return true;
+        }
+    }
     /**
      * Owner recovery, local only: offer the SAME received credential to the sink again on the callback executor. Never
      * contacts the relay and never repeats the original rotation or provisioning request. The sink re-applies its revision
-     * and ownership checks, so a newer owner selection still yields CONFLICT.
+     * and ownership checks, so a newer owner selection still yields CONFLICT. Admitted only for a settled (IDLE) receipt, so a
+     * second retry cannot rearm a queued or executing attempt.
      */
     public boolean retryHandoff(long actionId) {
-        LinkAction action;
+        long token;
         synchronized(ledgerLock) {
-            Unresolved u=ledger.get(actionId); action=receiptActions.get(actionId);
-            if(u==null || action==null) return false;
-            ledger.put(actionId,new Unresolved(u.receipt(),Handoff.PENDING));
+            Entry e=ledger.get(actionId);
+            if(e==null || e.attempt!=Attempt.IDLE) return false;
+            e.state=Handoff.PENDING; e.attempt=Attempt.QUEUED; e.token=token=++attemptSeq;
         }
-        action.rearmDelivery(); enqueueDelivery(action); flush(); return true;
+        enqueueAttempt(actionId,token); flush(); return true;
     }
     public void connect(String endpoint,String token,Sharing sharing) {
         synchronized(this) {
@@ -160,29 +189,40 @@ public final class LinkClient implements AutoCloseable {
     private void releaseReservation(LinkAction a) {
         if(a.releaseReservation()) synchronized(ledgerLock) { --reservations; }
     }
-    private void enqueueDelivery(LinkAction a) { outbox.add(() -> deliver(a)); }
+    private void enqueueDelivery(LinkAction a) { outbox.add(a::notifyObserver); }
+    private void enqueueAttempt(long actionId,long token) { outbox.add(() -> attempt(actionId,token)); }
     /**
      * Runs on the callback executor. Credential completion first (from the ledger, independent of any observer), then
      * the optional presentation observer. A sink failure or exception never loses the receipt.
      */
-    private void deliver(LinkAction a) {
-        Receipt receipt=null;
-        if(a.type.credentialBearing && a.result()!=null && a.result().outcome()==LinkAction.Outcome.SUCCESS && a.claimDelivery()) {
-            synchronized(ledgerLock) { Unresolved u=ledger.get(a.id); if(u!=null) receipt=u.receipt(); }
+    /**
+     * One handoff attempt, on the callback executor. Admission and completion are both checked against the attempt token
+     * under the ledger lock, but the sink itself runs with no lock held. A stale or duplicate task (token no longer current,
+     * or not QUEUED) does nothing.
+     */
+    private void attempt(long actionId,long token) {
+        Receipt receipt=null; CredentialSink s; LinkAction owner=null, noSink=null;
+        synchronized(ledgerLock) {
+            Entry e=ledger.get(actionId);
+            if(e==null || e.token!=token || e.attempt!=Attempt.QUEUED) return;
+            s=sink;
+            if(s==null) { e.attempt=Attempt.IDLE; noSink=receiptActions.get(actionId); }   // stays PENDING and owned; owner may retry
+            else { e.attempt=Attempt.EXECUTING; receipt=e.receipt; owner=receiptActions.get(actionId); }
         }
-        if(receipt!=null) {
-            Handoff outcome=Handoff.PENDING; CredentialSink s=sink;
-            if(s!=null) {
-                try { outcome=Objects.requireNonNullElse(s.accept(receipt),Handoff.UNCERTAIN); }
-                catch(RuntimeException unknown) { outcome=Handoff.UNCERTAIN; }
-            } else a.rearmDelivery();
+        if(s==null) { if(noSink!=null) noSink.recordHandoff(Handoff.PENDING); return; }
+        Handoff outcome=Handoff.UNCERTAIN;
+        try { outcome=Objects.requireNonNullElse(s.accept(receipt),Handoff.UNCERTAIN); }
+        catch(RuntimeException unknown) { outcome=Handoff.UNCERTAIN; }
+        finally {
             synchronized(ledgerLock) {
-                if(outcome==Handoff.SAVED) { ledger.remove(receipt.actionId()); receiptActions.remove(receipt.actionId()); }
-                else { Handoff next=outcome; ledger.computeIfPresent(receipt.actionId(),(k,u) -> new Unresolved(u.receipt(),next)); }
+                Entry e=ledger.get(actionId);
+                if(e!=null && e.token==token && e.attempt==Attempt.EXECUTING) {
+                    if(outcome==Handoff.SAVED) { ledger.remove(actionId); receiptActions.remove(actionId); }
+                    else { e.state=outcome; e.attempt=Attempt.IDLE; }
+                }
             }
-            a.recordHandoff(outcome);
         }
-        a.notifyObserver();
+        if(owner!=null) owner.recordHandoff(outcome);
     }
     /**
      * Dispatch pending completions. Must only be called while holding no lifecycle lock. Never runs a task inline: when no
@@ -312,10 +352,12 @@ public final class LinkClient implements AutoCloseable {
                 if(a.type.credentialBearing) {
                     // Ownership transfer: the reserved slot becomes a ledger entry; nothing is ever evicted to make room.
                     Receipt receipt=new Receipt(a.id,a.type,a.endpoint,value,a.previousToken,a.settingsRevision,a.connectionGeneration);
+                    long token;
                     synchronized(ledgerLock) {
                         if(a.releaseReservation()) --reservations;
-                        ledger.put(a.id,new Unresolved(receipt,Handoff.PENDING)); receiptActions.put(a.id,a);
+                        token=++attemptSeq; ledger.put(a.id,new Entry(receipt,token)); receiptActions.put(a.id,a);
                     }
+                    enqueueAttempt(a.id,token);
                     if(a.type==LinkAction.Type.ROTATE_TOKEN) rebind(a.previousToken,value);
                 }
             }

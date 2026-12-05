@@ -64,7 +64,7 @@ public final class LinkAction {
     volatile boolean admitted=true;
     private State state=State.QUEUED;
     private Result result;
-    private boolean sinkClaimed, notified, reservation;
+    private boolean notified, reservation;
     private Consumer<Result> observer;
     private Runnable redeliver=() -> { };
 
@@ -92,9 +92,6 @@ public final class LinkAction {
     synchronized void reserved() { reservation=true; }
     /** True exactly once while a receipt-capacity reservation is held. */
     synchronized boolean releaseReservation() { boolean held=reservation; reservation=false; return held; }
-    /** Claim the single handoff delivery for the next receipt hand-off attempt. */
-    synchronized boolean claimDelivery() { if(sinkClaimed) return false; sinkClaimed=true; return true; }
-    synchronized void rearmDelivery() { sinkClaimed=false; }
     void redeliverHook(Runnable hook) { synchronized(this) { redeliver=hook; } }
     /**
      * Attach the single presentation observer, replacing any previous one. If the action already ended and nobody was told

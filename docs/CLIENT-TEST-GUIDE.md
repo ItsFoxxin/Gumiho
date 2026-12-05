@@ -157,7 +157,8 @@ The ledger entry is released only when the sink returns `Handoff.SAVED`. Other s
 `PENDING` (not handed over yet), `SAVE_FAILED` (confirmed not persisted), `UNCERTAIN` (could not be established, or the sink threw)
 and `CONFLICT` (the owner selected another credential after the operation began; preserved, never activated). Admission is bounded:
 a credential-bearing action reserves one of 4 slots before it is sent, so capacity exhaustion refuses locally (`receipt_capacity`)
-and never evicts a receipt. `release(id)` is the owner's explicit decision to drop one; `retryHandoff` re-offers it. The ledger is
+and never evicts a receipt. `release(id)` is the owner's explicit decision to drop one; `retryHandoff` re-offers it (both admitted
+only for a settled receipt, see below). The ledger is
 not durable: closing the game before a receipt is saved loses it (RH-03). Observers never receive the key.
 
 **Confidentiality and recovery contract.** A received key is never copied, logged, shown in chat/status text or passed to any
@@ -166,9 +167,32 @@ in-memory ledger. The Link screen's **Keys** tab lists unresolved receipts with 
 CONFLICT) and offers deliberate, per-receipt actions only: *Retry local save* (re-offers the same key to the settings owner;
 sends nothing to the relay and never repeats the rotation or join; the revision and ownership checks run again, so a newer
 credential choice still produces CONFLICT), *Copy key* (confirmation dialog warning that the bearer key leaves Gumiho's private
-storage; the copy neither activates, connects nor shares) and *Discard key* (confirmation dialog warning of possible lockout).
+storage; the copy neither activates, connects nor shares) and *Discard key* (confirmation dialog: "Discarding releases Gumiho's in-memory copy of this credential. Its persistence may be
+uncertain. Losing this credential may prevent access to your relay membership." Discarding revokes nothing and reverses no remote operation).
 A CONFLICT receipt is never activated by the client; owner-driven reconciliation is RH-03. The tab marker `Keys!` shows how many
 receipts are held. The only other clipboard write in Link is the pre-existing, explicit single-use invite copy.
+
+**Per-receipt handoff ownership (RH01-R01).** Each ledger entry carries one attempt state, guarded by the ledger lock:
+`IDLE` (settled), `QUEUED` (an attempt task exists, the sink has not been entered) or `EXECUTING` (the sink is running). Every
+attempt has a unique token captured by its task.
+
+| Event | Allowed from | Result |
+| --- | --- | --- |
+| relay answers a credential-bearing action | (new entry) | `QUEUED`, state `PENDING`, token T1 |
+| attempt task runs, token current and `QUEUED` | `QUEUED` | `EXECUTING` (sink called with no monitor held); no sink yet: `IDLE`, `PENDING` |
+| sink returns `SAVED` | `EXECUTING` | entry removed (ownership released exactly once) |
+| sink returns `SAVE_FAILED`/`UNCERTAIN`/`CONFLICT`, returns null, throws or fails | `EXECUTING` | `IDLE` with that state (null/throw/Error = `UNCERTAIN`); receipt retained |
+| `retryHandoff(id)` | `IDLE` only | state `PENDING`, `QUEUED`, new token; otherwise refused, nothing is enqueued |
+| `release(id)` / `release(id,expectedState)` | `IDLE` only (and state equals `expectedState` if given) | entry removed; refused while `QUEUED` or `EXECUTING` |
+| executor rejects the task | `QUEUED` | task stays in the outbox, attempt stays `QUEUED`; `deliverPending()` retries it; no second attempt, no ownership loss |
+
+A task whose token is no longer current, or whose attempt is no longer `QUEUED` (stale or replayed), does nothing; a completion
+applies only to the attempt that is still `EXECUTING` under its own token. Receipts are independent: one receipt's attempt never
+blocks another's retry or release. Capacity counts ledger entries plus reservations; attempts never change either. An executing
+filesystem operation is never cancelled. In the Keys tab, *Discard key* is refused while an attempt is queued or executing
+("Persistence pending or in progress"), the confirmation re-validates the request id and the state the owner was shown when it is
+accepted, and a stale confirmation can never release a different receipt. Deterministic coverage: `LinkOwnershipTest` (hand-driven
+client-thread executor, latch-blocked sink, replayed stale tasks, barrier-released concurrent retries).
 
 **Uncertain persistence.** UNCERTAIN means the write may or may not have reached disk, so the private file and the active
 (in-memory) settings can differ; the receipt is retained and the UI says "may or may not". Do not resend the remote request.
