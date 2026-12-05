@@ -123,39 +123,72 @@ validation, verified backups, offline key recovery and membership storage rollba
 
 ## Link action lifecycle (RH-01)
 
-Every management, ping, invite and provisioning request is a `LinkAction` owned by `LinkClient`, not by the screen.
-Each action ends in exactly one local terminal outcome: `REJECTED`, `CANCELLED`, `SUCCESS`, `FAILED` or `UNKNOWN`.
-`UNKNOWN` means a transmitted request could not be confirmed; no outcome implies exactly-once remote mutation.
-Closing a screen only detaches its observer; the result stays on the action and a Link credential received from the relay is
-handed to the credential sink (LinkMod saves it to the existing private settings file) whatever screen or connection exists.
-Action-local relay rejections (403/404/400, ordinary 409, ping/invite 429) keep the session, roster and backoff untouched.
-Authentication failures, relay/server errors, malformed answers and lost transport results keep the previous conservative
-teardown, and a lost credential-bearing result is typed `UNCERTAIN_CREDENTIAL`.
+Every management, ping, invite and provisioning request is a `LinkAction` owned by `LinkClient`, not by the screen that asked.
 
-The `LinkLifecycleTest` suite runs inside `linkRegression` (so inside `check`) against a synthetic loopback relay; it needs no
-Node, Minecraft, network or credentials. It covers local queue rejection, queued cancellation, context/disconnect invalidation,
-observer detach, duplicate suppression, observer exceptions and reentry, lost mutation responses, rotation uncertainty,
-credential preservation across revision/context/disconnect, shutdown ownership, late responses, 401/5xx handling and the
-no-implicit-connect provisioning rule. Not covered, deliberately: durable pending-credential recovery (RH-03), recoverable
-invitation/founder provisioning (RH-07) and any live Minecraft screen behavior.
+**Local terminal outcomes.** Each action ends in exactly one of `REJECTED`, `CANCELLED`, `SUCCESS`, `FAILED` or `UNKNOWN`.
+Only queued (never transmitted) actions can be cancelled. `UNKNOWN` means a transmitted request could not be confirmed; no
+outcome implies exactly-once remote mutation, and the client never retries a possibly committed mutation. For a credential-bearing
+action `SUCCESS` only means the relay answered; whether the key was saved is `Result.handoff()`.
+
+**Transport uncertainty.** Non-delivery is concluded only from explicit phase evidence from `LinkHttp` (`NotSent`: connection could
+not be established, request could not be built, or the body is oversize). Exception causes are never searched. Timeouts, lost or
+reset responses, interrupted calls, malformed answers and 5xx are `UNKNOWN`; for key-bearing actions they are typed
+`UNCERTAIN_CREDENTIAL` (relay authority unknown: do not retry blindly).
+
+**Relay errors.** Only an explicit list of known `status:code` pairs is action-local (400 validation codes, 403 `forbidden`,
+404 `not_found`, 409 `cofounder_exists`/`name_in_use`/`relay_full`/`team_full`/`transfer_to_cofounder_first`, and the 429 codes
+`ping_rate_limited`/`too_many_pings`/`too_many_invites`); those keep the session, roster and backoff. 409 `stale_sequence` and
+`refresh_session` re-establish the session without teardown. 409 `publish_context_first` keeps the session, drops the cached
+roster and lets the next cycle republish before any snapshot. 401, 5xx, relay-wide `rate_limited`, unknown 429/409/4xx codes and
+malformed error bodies stay conservative (data cleared, backoff).
+
+**Callback threads and locks.** Observers and the credential sink run only on the client's callback executor (the Minecraft client
+thread in `LinkMod`), never while a `LinkClient` monitor is held and never inline. With no executor, or while it rejects work, the
+notification and any credential receipt stay queued and are retried (`deliverPending()`, called every tick). Callbacks may re-enter
+the client, also from other threads.
+
+**Observer contract.** One replaceable presentation observer per action; the stored result is independent of it; it is notified at
+most once (a late observer gets the stored result once); detach suppresses notification; a throwing observer is contained and counted
+as notified. Screens use `LinkPresentation` tickets: closing, covering with a confirmation dialog, or replacing a screen revokes them.
+
+**Credential receipts (not RH-03).** A key received from the relay (`ROTATE_TOKEN`, `PROVISION`) becomes a `Receipt` owned by the
+client's in-memory ledger, bound to the originating action, connection generation and the owner's credential-settings revision.
+The ledger entry is released only when the sink returns `Handoff.SAVED`. Other states stay owned and recoverable:
+`PENDING` (not handed over yet), `SAVE_FAILED` (confirmed not persisted), `UNCERTAIN` (could not be established, or the sink threw)
+and `CONFLICT` (the owner selected another credential after the operation began; preserved, never activated). Admission is bounded:
+a credential-bearing action reserves one of 4 slots before it is sent, so capacity exhaustion refuses locally (`receipt_capacity`)
+and never evicts a receipt. `release(id)` is the owner's explicit decision to drop one; `retryHandoff` re-offers it. The ledger is
+not durable: closing the game before a receipt is saved loses it (RH-03). Observers never receive the key.
+
+**Settings handoff.** `LinkCredentialHandoff` builds a validated copy, persists it atomically and reads it back; only a verified save
+publishes the copy and advances the credential revision, and previous settings objects are never mutated. Unrelated settings are
+copied over. A provisioned key is activated only if the owner's credential revision is unchanged, with sharing reset to OFF; a rotated
+key additionally requires the active key to still be the one it replaces. Nothing here connects or enables sharing; an
+already-requested connection continues with a rotated key, an explicit disconnect is never undone. `LinkMod.commitSettings` applies
+the same rule to owner-initiated changes, except that a change that only narrows sharing stays active in memory if the save fails.
+
+The suites run inside `linkRegression` (so inside `check`) against a synthetic loopback relay and a temporary directory; they need no
+Node, Minecraft, network or real credentials: `LinkLifecycleTest` (actions, outcomes, shutdown), `LinkCredentialTest` (ownership,
+handoff, conflicts, capacity) and `LinkDispatchTest` (lock-free dispatch, cross-thread reentry, executor rejection, observer
+contract, cancellation races, transport phases, relay error semantics). Not covered, deliberately: crash-durable pending credentials
+(RH-03), recoverable invitation/founder provisioning (RH-07), and real Minecraft screens (the screens and `LinkMod` are compiled by
+the native build but their rendering, confirmation dialogs and `Screen.removed()` wiring need live client acceptance).
 
 ### Interfaces proposed for RH-03 and RH-07 (not yet owner-accepted)
 
 - Submission: `LinkClient.<action>(..., Consumer<LinkAction.Result> observer)` returns a `LinkAction` (never null); a local refusal is
-  already terminal with `admitted()==false`. `provision(endpoint, credential, name, team, observer)` for glb_/gli_ credentials.
-- Identity: `LinkAction` carries `id`, `type`, `connectionGeneration`, `contextGeneration`, `credentialBinding` (credential class only,
-  never a secret) and `state` (QUEUED, TRANSMITTED, TERMINAL). `Result` carries outcome, `LinkError.Kind`, HTTP status, bounded relay
-  code and `transmitted`.
-- Observers: `LinkAction.observe(consumer)` returns a `Subscription` with `detach()`; late attach receives the stored result once.
-  `setCallbackExecutor(Executor)` selects the thread (the client thread in LinkMod); callbacks never run under a lifecycle lock.
-- Credential completion: `setCredentialSink(CredentialSink)`; `accept(Receipt)` returns true once persisted. A failed or absent
-  sink leaves the `Receipt` in an in-memory, bounded `unclaimedCredentials()` list. RH-03 should replace the sink with its durable
-  pending-credential service and keep the Receipt shape; this in-memory list is not persistence.
-- Typed errors: `LinkError.classify(Throwable, credentialBearing)` yields kind, status, code, `delivered` and `outcome()`.
-  RH-03 and RH-07 should treat `UNCERTAIN_CREDENTIAL` as "relay authority unknown; do not retry blindly".
-- Invalidation: `connect`, `disconnect`, context change, stalled game feed and `close` cancel only queued actions
-  (`CANCELLED`, reason code); a transmitted action always reports its own result.
-- Capability/authority metadata: not consumed yet; RH-02 has not published a protocol contract to consume.
+  already terminal with `admitted()==false` (`not_connected`, `queue_full`, `receipt_capacity`, `closed`). `provision(endpoint, credential, name, team, observer)`.
+- Identity: `id`, `type`, `connectionGeneration`, `contextGeneration`, `settingsRevision`, `credentialBinding` (credential class only)
+  and `state` (QUEUED, TRANSMITTED, TERMINAL). `Result` carries outcome, `LinkError.Kind`, status, bounded relay code, `transmitted`, `handoff`.
+- Observers: `observe(consumer)` (replaces) returning `Subscription.detach()`; `result()` for the stored outcome.
+- Credential ownership: `setCredentialSink(CredentialSink)` where `accept(Receipt)` returns a `Handoff`; `setSettingsRevisionSource(LongSupplier)`;
+  `unresolvedReceipts()`, `retryHandoff(id, action)`, `release(id)`. RH-03 should replace the file-backed sink with its durable
+  pending-credential service and keep `Receipt`/`Handoff` as the acknowledgement contract: acknowledge `SAVED` only after durable
+  persistence. RH-07 should create receipts for invitation/founder provisioning through the same ledger so ownership stays single.
+- Errors: `LinkError.classify(Throwable, credentialBearing)` yields kind, status, code, `delivered`, `outcome()`, `preservesConnection()`.
+- Invalidation: `connect`, `disconnect`, context change, stalled game feed and `close` cancel only queued actions (`CANCELLED`, reason code);
+  a transmitted action always reports its own result.
+- Capability/authority metadata: not consumed; RH-02 has published no contract.
 
 Reproduce Java/relay integration from either source project with:
 

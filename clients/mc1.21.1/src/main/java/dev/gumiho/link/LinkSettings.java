@@ -17,6 +17,11 @@ public final class LinkSettings {
             s.validate(); return s;
         } catch(RuntimeException e) { throw new IOException("Invalid private settings; file left unchanged"); }
     }
+    /** Independent copy; callers build and validate proposed settings without touching the active object. */
+    public LinkSettings copy() {
+        LinkSettings c=new LinkSettings(); c.endpoint=endpoint; c.memberToken=memberToken;
+        c.sharing=new LinkData.Sharing(sharing.locationRoles(),sharing.statsRoles()); return c;
+    }
     public void validate() {
         endpoint=LinkData.endpoint(endpoint).toString();
         if(!memberToken.isEmpty()) LinkData.token(memberToken,"gl1_");

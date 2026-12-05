@@ -97,18 +97,17 @@ public final class LinkMemberScreen extends Screen {
      * ticket so a late callback cannot touch this (or any replacement) screen. A rotated key is never handled here:
      * LinkMod's credential sink persists it even when this screen is already gone.
      */
-    private Object ticket;
+    private final LinkPresentation presentation=new LinkPresentation();
     private Consumer<LinkAction.Result> watch(String successNote) {
-        Object mine=new Object(); ticket=mine;
-        return result -> {
-            if(ticket!=mine) return;
-            ticket=null; busy=false;
+        return presentation.watch(result -> {
+            busy=false;
             note=result.outcome()!=LinkAction.Outcome.SUCCESS ? result.message()
-                    : result.answer()!=null ? "SAVE FAILED: new key copied to clipboard; store it privately before closing" : successNote;
+                    : result.type()==LinkAction.Type.ROTATE_TOKEN && result.handoff()!=LinkClient.Handoff.SAVED ? LinkScreen.unsaved(result.handoff())
+                    : successNote;
             if(minecraft!=null && minecraft.screen==this) rebuildWidgets();
-        };
+        });
     }
-    @Override public void removed() { ticket=null; super.removed(); }
+    @Override public void removed() { presentation.revoke(); super.removed(); }
     @Override public void tick() {
         super.tick();
         String next=fingerprint();
@@ -149,7 +148,7 @@ public final class LinkMemberScreen extends Screen {
     private int panelHeight() { return Math.min(250,height-8); }
     private int left() { return (width-panelWidth())/2; }
     private int top() { return (height-panelHeight())/2; }
-    @Override public void onClose() { ticket=null; minecraft.setScreen(parent); }
+    @Override public void onClose() { presentation.revoke(); minecraft.setScreen(parent); }
     @Override public boolean isPauseScreen() { return false; }
     @Override public void renderBackground(GuiGraphics g,int x,int y,float tick) { }
 }

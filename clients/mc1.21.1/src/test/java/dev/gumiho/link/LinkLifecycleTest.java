@@ -18,9 +18,9 @@ import static dev.gumiho.link.LinkData.*;
  * Pure Java: a synthetic loopback relay stands in for the real one, so no Minecraft, Node, credential or live service is used.
  */
 public final class LinkLifecycleTest {
-    private static int checks;
-    private static void check(boolean yes,String why) { checks++; if(!yes) throw new AssertionError(why); }
-    private static void await(BooleanSupplier ready,String why) throws Exception {
+    static int checks;
+    static void check(boolean yes,String why) { checks++; if(!yes) throw new AssertionError(why); }
+    static void await(BooleanSupplier ready,String why) throws Exception {
         long end=System.nanoTime()+15_000_000_000L;
         while(!ready.getAsBoolean() && System.nanoTime()<end) Thread.sleep(25);
         check(ready.getAsBoolean(),why);
@@ -82,7 +82,7 @@ public final class LinkLifecycleTest {
         final LinkClient client=new LinkClient(); final ScheduledExecutorService feed=Executors.newSingleThreadScheduledExecutor(r -> { Thread t=new Thread(r,"lifecycle-feed"); t.setDaemon(true); return t; });
         final AtomicReference<Sample> sample=new AtomicReference<>(sample("minecraft:overworld"));
         final AtomicBoolean feeding=new AtomicBoolean(true);
-        Rig() { client.sample(sample.get()); feed.scheduleAtFixedRate(() -> { if(feeding.get()) client.sample(sample.get()); },0,100,TimeUnit.MILLISECONDS); }
+        Rig() { client.setCallbackExecutor(Runnable::run); client.sample(sample.get()); feed.scheduleAtFixedRate(() -> { if(feeding.get()) client.sample(sample.get()); },0,100,TimeUnit.MILLISECONDS); }
         static Sample sample(String dimension) {
             return new Sample(new Context(serverKey("play.test"),dimension),new Position(1,64,2),new Stats(20,20,20,null,"minecraft:air","minecraft:air"));
         }
@@ -103,7 +103,8 @@ public final class LinkLifecycleTest {
     static int run() throws Exception {
         classification(); localRejection(); queuedCancellation(); contextInvalidation(); detachKeepsResult(); duplicateSuppression();
         observerSafety(); transportOutcomes(); actionLocalRejection(); authenticationAndTransport(); lateResponses();
-        credentialPreservation(); shutdownOwnership(); provisioningConsent();
+        shutdownOwnership(); provisioningConsent();
+        LinkCredentialTest.run(); LinkDispatchTest.run();
         return checks;
     }
 
@@ -117,9 +118,20 @@ public final class LinkLifecycleTest {
                 new Case(409,"name_in_use",LinkError.Kind.ACTION_REJECTED,REJECTED,true),
                 new Case(409,"stale_sequence",LinkError.Kind.SESSION_REFRESH,FAILED,false),
                 new Case(409,"refresh_session",LinkError.Kind.SESSION_REFRESH,FAILED,false),
-                new Case(409,"",LinkError.Kind.SESSION_REFRESH,FAILED,false),
+                new Case(409,"publish_context_first",LinkError.Kind.CONTEXT_REQUIRED,FAILED,true),
+                new Case(409,"",LinkError.Kind.UNKNOWN,UNKNOWN,false),
+                new Case(409,"surprise",LinkError.Kind.UNKNOWN,UNKNOWN,false),
+                new Case(400,"invalid_store",LinkError.Kind.UNKNOWN,UNKNOWN,false),
+                new Case(403,"",LinkError.Kind.UNKNOWN,UNKNOWN,false),
+                new Case(404,"surprise",LinkError.Kind.UNKNOWN,UNKNOWN,false),
+                new Case(409,"team_full",LinkError.Kind.ACTION_REJECTED,REJECTED,true),
+                new Case(409,"transfer_to_cofounder_first",LinkError.Kind.ACTION_REJECTED,REJECTED,true),
                 new Case(429,"ping_rate_limited",LinkError.Kind.RATE_LIMITED,REJECTED,true),
+                new Case(429,"too_many_pings",LinkError.Kind.RATE_LIMITED,REJECTED,true),
+                new Case(429,"too_many_invites",LinkError.Kind.RATE_LIMITED,REJECTED,true),
                 new Case(429,"rate_limited",LinkError.Kind.RATE_LIMITED,REJECTED,false),
+                new Case(429,"surprise",LinkError.Kind.RATE_LIMITED,REJECTED,false),
+                new Case(429,"",LinkError.Kind.RATE_LIMITED,REJECTED,false),
                 new Case(401,"unauthorized",LinkError.Kind.AUTHENTICATION,FAILED,false),
                 new Case(500,"internal_error",LinkError.Kind.UNAVAILABLE,UNKNOWN,false),
                 new Case(503,"",LinkError.Kind.UNAVAILABLE,UNKNOWN,false),
@@ -132,7 +144,12 @@ public final class LinkLifecycleTest {
         var malformed=LinkError.classify(new ExecutionException(new LinkHttp.Malformed()),false);
         check(malformed.kind()==LinkError.Kind.MALFORMED && malformed.outcome()==UNKNOWN && !malformed.preservesConnection(),"malformed answer is unknown");
         check(LinkError.classify(new LinkHttp.Malformed(),true).kind()==LinkError.Kind.UNCERTAIN_CREDENTIAL,"credential-bearing malformed answer is uncertain");
-        check(LinkError.classify(new java.net.ConnectException(),false).outcome()==FAILED,"connection refused was never delivered");
+        check(LinkError.classify(new LinkHttp.NotSent(new java.net.ConnectException()),false).outcome()==FAILED,"explicit pre-dispatch evidence means never delivered");
+        check(LinkError.classify(new ExecutionException(new LinkHttp.NotSent(new IllegalArgumentException())),false).outcome()==FAILED,"wrapped explicit evidence still counts");
+        check(LinkError.classify(new java.net.ConnectException(),false).outcome()==UNKNOWN,"bare ConnectException is not proof of non-delivery");
+        check(LinkError.classify(new java.io.IOException(new java.net.ConnectException()),false).outcome()==UNKNOWN,"nested ConnectException is not proof of non-delivery");
+        check(LinkError.classify(new java.net.http.HttpConnectTimeoutException("x"),false).outcome()==UNKNOWN,"unmarked connect timeout stays unknown");
+        check(LinkError.classify(new InterruptedException(),false).outcome()==UNKNOWN && LinkError.classify(new InterruptedException(),true).kind()==LinkError.Kind.UNCERTAIN_CREDENTIAL,"interrupted mutation is unknown");
         check(LinkError.classify(new java.io.IOException(),false).outcome()==UNKNOWN,"lost transport result is unknown");
         check(LinkError.classify(new java.io.IOException(),true).kind()==LinkError.Kind.UNCERTAIN_CREDENTIAL,"lost credential result is uncertain");
         check(LinkError.classify(new IllegalStateException(),false).outcome()==UNKNOWN,"unexpected exception stays conservative");
@@ -257,7 +274,7 @@ public final class LinkLifecycleTest {
             await(() -> rig.client.view().members().size()==2 && rig.client.requested(),"connection recovers after backoff");
             Obs rotate=new Obs(); LinkAction r=rig.client.rotateToken(rotate); drain(r);
             check(r.result().outcome()==UNKNOWN && r.result().error()==LinkError.Kind.UNCERTAIN_CREDENTIAL,"lost rotation result is uncertain credential authority");
-            check(rig.client.unclaimedCredentials().isEmpty(),"no credential invented for an unknown result");
+            check(rig.client.unresolvedReceipts().isEmpty(),"no credential invented for an unknown result");
         }
         Relay dead=new Relay(); URI gone=dead.url(); dead.close();
         try(Rig rig=new Rig()) {
@@ -359,58 +376,6 @@ public final class LinkLifecycleTest {
         }
     }
 
-    // Scenario 11: received credentials survive screen, revision and context changes
-    private static void credentialPreservation() throws Exception {
-        try(Relay relay=new Relay(); Rig rig=new Rig()) {
-            relay.routes.put("POST /v1/me/token",Relay.delay(500,"{\"token\":\""+NEW_KEY+"\"}"));
-            List<LinkClient.Receipt> saved=Collections.synchronizedList(new ArrayList<>());
-            rig.client.setCredentialSink(r -> { saved.add(r); return true; });
-            rig.connect(relay); rig.awaitConnected();
-            Obs screen=new Obs();
-            LinkAction a=rig.client.rotateToken(null);
-            a.observe(screen).detach();                       // screen closed immediately
-            await(() -> relay.hits("POST /v1/me/token")>0,"rotation transmitted");
-            rig.sample.set(Rig.sample("minecraft:the_nether")); rig.client.sample(rig.sample.get());   // context generation changes
-            drain(a);
-            check(a.result().outcome()==SUCCESS && saved.size()==1 && saved.get(0).token().equals(NEW_KEY),"rotated key reached the sink with no screen and a new context");
-            check(a.result().answer()==null,"sink-handled credential is not exposed to presentation");
-            check(rig.client.unclaimedCredentials().isEmpty(),"sink acceptance releases the in-memory copy");
-            check(rig.client.requested(),"existing connection request continues with the new key");
-            check(!saved.get(0).toString().contains(NEW_KEY),"receipt toString redacted");
-        }
-        try(Relay relay=new Relay(); Rig rig=new Rig()) {
-            relay.routes.put("POST /v1/me/token",Relay.delay(500,"{\"token\":\""+NEW_KEY+"\"}"));
-            List<LinkClient.Receipt> saved=Collections.synchronizedList(new ArrayList<>());
-            rig.client.setCredentialSink(r -> { saved.add(r); return true; });
-            rig.connect(relay); rig.awaitConnected();
-            LinkAction a=rig.client.rotateToken(null);
-            await(() -> relay.hits("POST /v1/me/token")>0,"rotation transmitted");
-            rig.client.disconnect();                          // explicit disconnect during the request
-            drain(a);
-            check(saved.size()==1 && !rig.client.requested(),"credential preserved and no implicit reconnect after explicit disconnect");
-        }
-        try(Relay relay=new Relay(); Rig rig=new Rig()) {
-            // Sink failure: the credential stays available in memory and goes to the observer rather than being discarded.
-            rig.client.setCredentialSink(r -> { throw new IllegalStateException("disk full"); });
-            rig.connect(relay); rig.awaitConnected();
-            Obs obs=new Obs(); LinkAction a=rig.client.rotateToken(obs); drain(a);
-            check(rig.client.unclaimedCredentials().size()==1,"failed sink leaves the credential retained");
-            check(obs.only().answer()!=null,"unhandled credential still reaches an attached observer");
-            rig.client.forgetUnclaimed(a.id); check(rig.client.unclaimedCredentials().isEmpty(),"explicit release");
-        }
-        try(Relay relay=new Relay(); Rig rig=new Rig()) {
-            relay.routes.put("POST /v1/join",Relay.delay(600,"{\"token\":\""+NEW_KEY+"\"}"));
-            List<LinkClient.Receipt> saved=Collections.synchronizedList(new ArrayList<>());
-            rig.client.setCredentialSink(r -> { saved.add(r); return true; });
-            LinkAction a=rig.client.provision(relay.url().toString(),token("gli_",'z'),"Me","",null);
-            await(() -> relay.hits("POST /v1/join")>0,"join transmitted");
-            rig.client.connect(relay.url().toString(),MEMBER_KEY,Sharing.none());   // revision changes mid-request
-            drain(a);
-            check(a.result().outcome()==SUCCESS && saved.size()==1 && saved.get(0).type()==LinkAction.Type.PROVISION,"provisioned key survives a connection revision change");
-            check(saved.get(0).endpoint().equals(relay.url()),"receipt carries the issuing endpoint");
-        }
-    }
-
     // Scenario 7: shutdown does not silently discard action ownership
     private static void shutdownOwnership() throws Exception {
         try(Relay relay=new Relay()) {
@@ -443,14 +408,15 @@ public final class LinkLifecycleTest {
         try(Relay relay=new Relay(); Rig rig=new Rig()) {
             Obs obs=new Obs();
             LinkAction a=rig.client.provision(relay.url().toString(),token("glb_",'o'),"Me","Team",obs); drain(a);
-            check(a.result().outcome()==SUCCESS && obs.only().answer()!=null,"without a sink the observer receives the credential");
+            check(a.result().outcome()==SUCCESS && obs.only().answer()==null && obs.only().handoff()==LinkClient.Handoff.PENDING,"without a sink the credential waits in the ledger, never in the observer");
+            check(rig.client.unresolvedReceipts().size()==1 && rig.client.unresolvedReceipts().get(0).state()==LinkClient.Handoff.PENDING,"receipt owned by the client");
             check(!rig.client.requested(),"provisioning never connects");
             Thread.sleep(1300);
             check(relay.hits("PUT /v1/me/status")==0 && relay.hits("GET /v1/session")==0,"no status upload or session after provisioning");
             Obs bad=new Obs();
             relay.routes.put("POST /v1/join",Relay.status(403,"forbidden"));
             LinkAction rejected=rig.client.provision(relay.url().toString(),token("gli_",'q'),"Me","",bad); drain(rejected);
-            check(rejected.result().outcome()==REJECTED && bad.count()==1 && rig.client.unclaimedCredentials().size()<=1,"rejected join ends REJECTED without a credential");
+            check(rejected.result().outcome()==REJECTED && bad.count()==1 && rig.client.unresolvedReceipts().size()==1,"rejected join ends REJECTED without a credential");
         }
     }
 }

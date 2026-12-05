@@ -41,7 +41,8 @@ public final class LinkScreen extends Screen {
             button(x+half+4,y+70,half,"Disconnect | 연결 끊기","Clear local data now; relay data expires within five seconds if unreachable.",() -> { LinkMod.CLIENT.disconnect(); note="Disconnected; local data cleared"; });
             button(x,y+94,w,"Join / Create | 가입 / 생성","Paste gli_ invite to join; glb_ owner key to create. Does not auto-connect or upload.",this::provision);
             button(x,y+116,w,"Forget member key | 키 삭제","Disconnect and remove saved member credential. Does not leave or delete your relay team.",() -> {
-                LinkMod.CLIENT.disconnect(); credential=""; LinkMod.settings.memberToken=""; save();
+                LinkMod.CLIENT.disconnect(); LinkSettings proposed=LinkMod.settings.copy(); proposed.memberToken="";
+                if(commit(proposed)) credential="";
             });
         } else if(page==1) {
             for(int i=0;i<ROLES.size();i++) {
@@ -50,7 +51,8 @@ public final class LinkScreen extends Screen {
                 button(x+half+4,y+i*24,half,on(sharing.statsRoles().contains(role))+" Stats "+role,"Own health, hunger, armor percent, held item IDs only; never inventory contents.",() -> toggle(role,false));
             }
             button(x,y+116,w,"All sharing OFF | 공유 모두 끄기","Immediately disconnect, then clear both audiences.",() -> {
-                LinkMod.CLIENT.disconnect(); LinkMod.settings.sharing=Sharing.none(); save(); rebuildWidgets();
+                LinkMod.CLIENT.disconnect(); LinkSettings proposed=LinkMod.settings.copy(); proposed.sharing=Sharing.none();
+                commit(proposed); rebuildWidgets();
             });
         } else if(page==2) {
             button(x,y,w,KINDS.get(kind)+" · "+(point==null?"Use Ping key | 핑 키":LinkMod.point(point)),"The Ping key captures the looked-at hit point, or your position if aiming at empty air.",() -> { kind=(kind+1)%KINDS.size(); rebuildWidgets(); });
@@ -101,18 +103,22 @@ public final class LinkScreen extends Screen {
         LinkMod.CLIENT.disconnect(); Sharing old=LinkMod.settings.sharing;
         List<String> loc=new ArrayList<>(old.locationRoles()), stats=new ArrayList<>(old.statsRoles());
         List<String> list=location?loc:stats; if(!list.remove(role)) list.add(role);
-        LinkMod.settings.sharing=new Sharing(loc,stats); save(); rebuildWidgets();
+        LinkSettings proposed=LinkMod.settings.copy(); proposed.sharing=new Sharing(loc,stats);
+        commit(proposed); rebuildWidgets();
     }
-    private boolean save() {
-        try { LinkMod.settings.save(LinkMod.PRIVATE_FILE); note="Saved; reconnect to apply | 저장됨"; return true; }
-        catch(Exception ignored) { note="Save failed; check private config file"; return false; }
+    /** Persist a proposed copy first; the active settings change only when LinkMod confirms it (or the change only narrows sharing). */
+    private boolean commit(LinkSettings proposed) {
+        boolean saved=LinkMod.commitSettings(proposed);
+        note=saved?"Saved; reconnect to apply | 저장됨":"Not saved; check private config file. Settings unchanged unless sharing was narrowed.";
+        return saved;
     }
     private void connect() {
         LinkMod.CLIENT.disconnect();
         try {
-            LinkMod.settings.endpoint=LinkData.endpoint(endpoint).toString();
-            LinkMod.settings.memberToken=LinkData.token(credential,"gl1_");
-            if(save()) { LinkMod.CLIENT.sample(LinkMod.capture(minecraft)); LinkMod.CLIENT.connect(endpoint,credential,LinkMod.settings.sharing); }
+            LinkSettings proposed=LinkMod.settings.copy();
+            proposed.endpoint=LinkData.endpoint(endpoint).toString();
+            proposed.memberToken=LinkData.token(credential,"gl1_");
+            if(commit(proposed)) { LinkMod.CLIENT.sample(LinkMod.capture(minecraft)); LinkMod.CLIENT.connect(endpoint,credential,LinkMod.settings.sharing); }
         } catch(RuntimeException ignored) { note="Use HTTPS or local 127.0.0.1, and a gl1_ member key"; }
     }
     private void provision() {
@@ -123,17 +129,15 @@ public final class LinkScreen extends Screen {
         } catch(RuntimeException ignored) { busy=false; note="Paste gli_ invite or glb_ owner key; check relay URL"; }
     }
     /** Presentation-only observer; revoked when this screen is removed, so stale callbacks never touch a replacement. */
-    private Object ticket;
+    private final LinkPresentation presentation=new LinkPresentation();
     private Consumer<LinkAction.Result> watch(String unused) {
-        Object mine=new Object(); ticket=mine;
-        return result -> {
-            if(ticket!=mine) return;
-            ticket=null; busy=false;
+        return presentation.watch(result -> {
+            busy=false;
             if(result.outcome()!=LinkAction.Outcome.SUCCESS) note=result.message();
             else switch(result.type()) {
                 case PROVISION -> {
-                    if(result.answer()!=null) note="SAVE FAILED: member key copied to clipboard; store it privately";
-                    else { credential=LinkMod.settings.memberToken; endpoint=LinkMod.settings.endpoint; note="Member key saved. Sharing OFF. Press Connect."; }
+                    if(result.handoff()==LinkClient.Handoff.SAVED) { credential=LinkMod.settings.memberToken; endpoint=LinkMod.settings.endpoint; note="Member key saved. Sharing OFF. Press Connect."; }
+                    else note=unsaved(result.handoff());
                 }
                 case INVITE -> {
                     if(result.answer()!=null) {
@@ -144,9 +148,18 @@ public final class LinkScreen extends Screen {
                 default -> note=result.message();
             }
             if(minecraft!=null && minecraft.gui.screen()==this) rebuildWidgets();
+        });
+    }
+    /** The key was received but is not the active saved key; it is held in memory and copied to the clipboard. */
+    static String unsaved(LinkClient.Handoff handoff) {
+        return switch(handoff==null?LinkClient.Handoff.PENDING:handoff) {
+            case SAVE_FAILED -> "NOT SAVED: member key copied to clipboard; store it privately";
+            case UNCERTAIN -> "SAVE UNCERTAIN: member key copied to clipboard; verify the private file";
+            case CONFLICT -> "Member key kept but NOT activated (settings changed meanwhile); copied to clipboard";
+            default -> "Member key received; saving pending";
         };
     }
-    @Override public void removed() { ticket=null; super.removed(); }
+    @Override public void removed() { presentation.revoke(); super.removed(); }
     @Override public void extractRenderState(GuiGraphicsExtractor g,int mx,int my,float partial) {
         super.extractBackground(g,mx,my,partial);
         g.fill(left(),top(),left()+panelWidth(),top()+panelHeight(),LinkMod.BACKGROUND);
@@ -190,7 +203,7 @@ public final class LinkScreen extends Screen {
     private int panelHeight() { return Math.min(250,height-8); }
     private int left() { return (width-panelWidth())/2; }
     private int top() { return (height-panelHeight())/2; }
-    @Override public void onClose() { ticket=null; minecraft.gui.setScreen(parent); }
+    @Override public void onClose() { presentation.revoke(); minecraft.gui.setScreen(parent); }
     @Override public boolean isPauseScreen() { return false; }
     @Override public void extractBackground(GuiGraphicsExtractor g,int x,int y,float tick) { }
 }

@@ -81,6 +81,15 @@ public final class LinkRegressionTest {
             check(!redirected.get(),"credentials never follow redirect");
         } finally {server.stop(0);executor.close();}
     }
+    /** Test-only sink: captures the synthetic key and reports SAVED; the real client keeps it in its receipt ledger otherwise. */
+    private static String provisionKey(LinkClient client,String url,String credential,String name,String team) throws Exception {
+        AtomicReference<String> key=new AtomicReference<>(); CompletableFuture<LinkAction.Result> done=new CompletableFuture<>();
+        client.setCallbackExecutor(Runnable::run);
+        client.setCredentialSink(receipt -> { key.set(receipt.token()); return LinkClient.Handoff.SAVED; });
+        client.provision(url,credential,name,team,done::complete);
+        check(done.get(8,TimeUnit.SECONDS).outcome()==LinkAction.Outcome.SUCCESS && key.get()!=null,"provisioning delivered a key to the sink");
+        return key.get();
+    }
     private static Member member(LinkClient client,String name) { return client.view().members().stream().filter(m -> m.name().equals(name)).findFirst().orElse(null); }
     private static void integration(String node,String fixture) throws Exception {
         Process relay=new ProcessBuilder(node,fixture).start();
@@ -90,10 +99,10 @@ public final class LinkRegressionTest {
         JsonObject info=json(line); var url=endpoint(info.get("endpoint").getAsString());
         ScheduledExecutorService feed=Executors.newSingleThreadScheduledExecutor();
         try(LinkHttp http=new LinkHttp(); LinkClient alice=new LinkClient(); LinkClient bob=new LinkClient()) {
-            String a=alice.provision(url.toString(),info.get("bootstrap").getAsString(),"Alice","FoxTest").get(8,TimeUnit.SECONDS);
+            String a=provisionKey(alice,url.toString(),info.get("bootstrap").getAsString(),"Alice","FoxTest");
             check(!alice.requested(),"owner provisioning does not connect");
             String invite=http.request(url,a,"POST","/v1/invites",json("{}")).get("token").getAsString();
-            String b=bob.provision(url.toString(),invite,"Bob","").get(8,TimeUnit.SECONDS);
+            String b=provisionKey(bob,url.toString(),invite,"Bob","");
             check(!bob.requested(),"invite provisioning does not connect");
             String bid=http.request(url,b,"GET","/v1/session",null).getAsJsonObject("self").get("id").getAsString();
             Context context=new Context(serverKey("play.test"),"minecraft:overworld");
